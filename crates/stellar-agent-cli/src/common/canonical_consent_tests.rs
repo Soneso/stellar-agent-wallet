@@ -380,6 +380,56 @@ async fn canonical_recovery_keeps_signed_clocks() {
     }
 }
 
+#[tokio::test]
+#[serial_test::serial(clock)]
+#[serial_test::serial]
+async fn approve_list_keeps_a_usable_payment_past_the_waiting_end() {
+    use crate::commands::approve::status::tests::{dispatch, dispatch_raw};
+
+    for revoke in [false, true] {
+        let (fixture, context, _) = confirmation_fixture(&format!("list-consent-{revoke}"));
+        let name = fixture.name();
+        let clock = crate::test_rpc::PinnedClock::new(clock_now().unwrap());
+        let (intent, summary, handle) = staged(&fixture, &context, 0, MemoFact::None, 0);
+        let entry = park_staged(&fixture, &context, &intent, &summary, &handle);
+        // Consent halfway through the two-minute request leaves a minute after waiting.
+        clock.hand.set(entry.created_at_unix_ms.midpoint(entry.expires_at_unix_ms));
+        let _driver = driver::install(driver::fixture_credential());
+        let witness = confirm_staged(&fixture, &context, &summary, &handle)
+            .await
+            .unwrap();
+        clock.hand.set(entry.expires_at_unix_ms + 1);
+        if revoke {
+            let (rc, result) = dispatch(
+                name,
+                &["approve", "revoke", "--id", &entry.approval_nonce, "--output", "json"],
+            )
+            .await;
+            assert_eq!(rc, 0, "{result}");
+            assert_eq!(result["data"]["state"], "revoked");
+        } else {
+            let (rc, result) = dispatch(name, &["approve", "list", "--output", "json"]).await;
+            assert_eq!(rc, 0, "{result}");
+            let data = &result["data"];
+            assert_eq!(data["expired_count"], 0, "{result}");
+            let row = &data["pending"][0];
+            assert_eq!(row["approval_nonce"], entry.approval_nonce);
+            assert_eq!(row["expired"], false);
+            assert_eq!(row["execution_expires_at_ms"], witness.execution_expires_at_ms());
+            let (rc, table) = dispatch_raw(name, &["approve", "list", "--output", "table"]).await;
+            assert_eq!(rc, 0, "{table}");
+            assert!(table.contains("approved  (expires in 59s)"), "{table}");
+            clock.hand.set(witness.execution_expires_at_ms());
+        }
+        let (rc, result) = dispatch(name, &["approve", "list", "--output", "json"]).await;
+        assert_eq!(rc, 0, "{result}");
+        let data = &result["data"];
+        assert_eq!(data["expired_count"], 1, "{result}");
+        assert_eq!(data["pending"], serde_json::json!([]));
+        assert_eq!(data["resolved"], serde_json::json!([]));
+    }
+}
+
 /// A crash after a canonical record opens and before its inbox entry's first
 /// write leaves the record without an entry. The retry, a minute later,
 /// queues a new entry over the decision's whole lifetime, and its consent to

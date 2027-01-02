@@ -2124,6 +2124,22 @@ pub(super) fn approval_required_message(
     )
 }
 
+/// The expiry here belongs to the approval request. The simulation has its own deadline.
+pub(super) fn approval_fields(
+    entry: &stellar_agent_core::approval::PendingApproval,
+    profile: &str,
+    chain_id: &str,
+) -> Value {
+    serde_json::json!({
+        "approval_nonce": entry.approval_nonce,
+        "profile": profile,
+        "chain_id": chain_id,
+        "expires_at_unix_ms": entry.expires_at_unix_ms,
+        "expires_at_utc": stellar_agent_core::timefmt::unix_ms_to_rfc3339(entry.expires_at_unix_ms),
+        "reason": entry.reason,
+    })
+}
+
 pub(super) fn approval_instructions(approval_nonce: &str, profile_name: &str) -> String {
     format!(
         "The owner runs `{}` in their own terminal, then repeat this call with {SENDS_NONCE}",
@@ -10548,7 +10564,10 @@ pub(crate) mod tests {
         assert_eq!(requests.len(), 1, "{requests:?}");
         assert!(
             message.contains(&requests[0].approval_nonce)
-                && message.contains(&format!("{} unix ms", requests[0].expires_at_unix_ms)),
+                && message.contains(&format!(
+                    "opt-in expires at {}",
+                    stellar_agent_core::timefmt::unix_ms_to_rfc3339(requests[0].expires_at_unix_ms)
+                )),
             "{message}"
         );
         inbox.get(&requests[0].approval_nonce).unwrap().clone()

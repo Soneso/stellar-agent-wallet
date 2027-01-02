@@ -52,7 +52,10 @@ fn status_accepts_exactly_one_id() {
     }
 }
 
-fn write_entries(path: &std::path::Path, entries: &[PendingApproval]) {
+pub(in crate::commands::approve) fn write_entries(
+    path: &std::path::Path,
+    entries: &[PendingApproval],
+) {
     #[derive(serde::Serialize)]
     struct File<'a> {
         pending: &'a [PendingApproval],
@@ -463,6 +466,7 @@ async fn approval_status_expiry_boundary_cli_mcp() {
         attest(&mut entry, &profile);
         write_entries(&path, std::slice::from_ref(&entry));
         let (rc, result) = surfaces(NAME, &server, &entry.approval_nonce).await;
+        assert_eq!(result["data"]["expires_at_utc"], "2030-03-17T17:46:40Z");
         assert_eq!(rc, 0, "{result}");
         assert_eq!(
             (

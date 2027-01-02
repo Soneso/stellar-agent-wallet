@@ -18,6 +18,7 @@ use stellar_agent_core::error::{ApprovalFailure, AuthError, SubmissionError, Wal
 use stellar_agent_core::policy::{pin::PinState, v1::PolicyStateStore};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_core::protected::verified_policy::VerifiedPolicy;
+use stellar_agent_core::timefmt::unix_ms_to_rfc3339;
 
 use super::{ApprovalState, ApprovalStatus, Approvals, WireApproval, records};
 use crate::policy_state::operations::WindowSection;
@@ -204,7 +205,9 @@ impl<'a> ApprovalStatusSnapshot<'a> {
                 let mut view = json!({
                     "state": state, "kind": record.kind.kind_name(),
                     "created_at_ms": record.created_at_ms, "expires_at_ms": expiry,
+                    "expires_at_utc": unix_ms_to_rfc3339(expiry),
                     "waiting_expires_at_ms": record.waiting_expires_at_ms,
+                    "waiting_expires_at_utc": unix_ms_to_rfc3339(record.waiting_expires_at_ms),
                     "binding": binding(record.subject_kind),
                     "reusable": false, "reuse_kind": "none",
                 });
@@ -214,9 +217,10 @@ impl<'a> ApprovalStatusSnapshot<'a> {
                     view["subject_digest"] =
                         stellar_agent_core::hex::encode(&record.subject).into();
                 }
-                if let Some(consent) = &record.consent {
+                if let (Some(consent), Some(end)) = (&record.consent, record.execution_end()) {
                     view["attested_at_ms"] = consent.consent_at_ms.into();
-                    view["execution_expires_at_ms"] = consent.execution_expires_at_ms.into();
+                    view["execution_expires_at_ms"] = end.into();
+                    view["execution_expires_at_utc"] = unix_ms_to_rfc3339(end).into();
                 }
                 let facts = ApprovalStatus::facts(record.clone(), self.profile);
                 let (mut inspection, receipt_profile) = inspect_stored_approval_with_profile(
@@ -365,6 +369,7 @@ fn pending_view(entry: &PendingApproval, now: u64, name: &str, profile: &Profile
     let mut view = json!({
         "state": state, "kind": kind,
         "expires_at_ms": entry.expires_at_unix_ms,
+        "expires_at_utc": unix_ms_to_rfc3339(entry.expires_at_unix_ms),
         "reusable": false, "reuse_kind": "none",
     });
     match &entry.kind {

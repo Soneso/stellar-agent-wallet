@@ -90,6 +90,21 @@ pub const SIGNED_RP_ID: &str = "approve.example.invalid";
 /// The certificate pin of the fixture's signed-origin policies.
 pub const SIGNED_CERT_SPKI_SHA256: [u8; 32] = [0xab; 32];
 
+/// Sets the wall clock close to the waiting deadline and returns that time and its guard.
+///
+/// # Panics
+///
+/// Panics if the fixture deadline is less than ten seconds after the epoch.
+pub fn late_consent_clock(entry: &PendingApproval) -> (u64, crate::timefmt::test_clock::Guard) {
+    // The challenge also uses a monotonic timer. Allow time for the test authenticator.
+    const REMAINING_MS: u64 = 10_000;
+    let at = entry.expires_at_unix_ms - REMAINING_MS;
+    let guard = crate::timefmt::test_clock::install(std::sync::Arc::new(
+        crate::timefmt::MockClock::new(move || Ok(at)),
+    ));
+    (at, guard)
+}
+
 /// An enabled protected profile with a signed policy, under a temporary home.
 pub struct ProtectedConsentFixture {
     _guard: StellarAgentHomeGuard,

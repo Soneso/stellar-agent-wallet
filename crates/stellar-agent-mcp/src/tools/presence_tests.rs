@@ -3715,12 +3715,13 @@ fn classic_names(tool: Tool) -> [&'static str; 2] {
 
 /// The keys whose values change from call to call: nonces, envelopes,
 /// instants, business ids and request ids.
-const VOLATILE_KEYS: [&str; 7] = [
+const VOLATILE_KEYS: [&str; 8] = [
     "approval_nonce",
     "business_id",
     "close_time_unix",
     "envelope_xdr",
     "expires_at_unix_ms",
+    "expires_at_utc",
     "nonce",
     "request_id",
 ];

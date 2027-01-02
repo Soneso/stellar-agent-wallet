@@ -7,6 +7,7 @@ Some(false)
       "approval_nonce": "<volatile>",
       "chain_id": "stellar:mainnet",
       "expires_at_unix_ms": "<volatile>",
+      "expires_at_utc": "<volatile>",
       "profile": "operator",
       "reason": "operator review",
       "summary": {
@@ -82,6 +83,7 @@ Some(false)
       "approval_nonce": "<volatile>",
       "chain_id": "stellar:mainnet",
       "expires_at_unix_ms": "<volatile>",
+      "expires_at_utc": "<volatile>",
       "profile": "operator",
       "reason": "operator review",
       "summary": {
@@ -154,6 +156,7 @@ Some(false)
       "approval_nonce": "<volatile>",
       "chain_id": "stellar:mainnet",
       "expires_at_unix_ms": "<volatile>",
+      "expires_at_utc": "<volatile>",
       "profile": "operator",
       "reason": "operator review",
       "summary": {
@@ -219,6 +222,7 @@ Some(false)
       "approval_nonce": "<volatile>",
       "chain_id": "stellar:mainnet",
       "expires_at_unix_ms": "<volatile>",
+      "expires_at_utc": "<volatile>",
       "profile": "operator",
       "reason": "operator review",
       "summary": {
@@ -299,6 +303,7 @@ Some(false)
       "chain_id": "stellar:mainnet",
       "endpoint_host": "rpc.example.invalid",
       "expires_at_unix_ms": "<volatile>",
+      "expires_at_utc": "<volatile>",
       "instructions": "The owner runs `stellar-agent approve --id <volatile> --profile operator` in their own terminal, then repeat this call with approval_nonce",
       "profile": "operator",
       "reason": "operator review",
@@ -343,6 +348,7 @@ Some(false)
       "chain_id": "stellar:mainnet",
       "endpoint_host": "rpc.example.invalid",
       "expires_at_unix_ms": "<volatile>",
+      "expires_at_utc": "<volatile>",
       "instructions": "The owner runs `stellar-agent approve --id <volatile> --profile operator` in their own terminal, then repeat this call with approval_nonce",
       "profile": "operator",
       "reason": "operator review",

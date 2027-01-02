@@ -1613,23 +1613,17 @@ struct ApprovalView<'a> {
 /// signer and the instructions added. A protected profile also adds the endpoint
 /// host. It carries no payment payload.
 fn approval_response(view: &ApprovalView<'_>) -> CallToolResult {
-    let mut approval = json!({
-        "approval_nonce": view.entry.approval_nonce,
-        "profile": view.profile,
-        "chain_id": view.chain_id,
-        "expires_at_unix_ms": view.entry.expires_at_unix_ms,
-        "reason": view.entry.reason,
-        "signer": view.signer,
-        "summary": {
-            "payTo": view.requirements.pay_to,
-            "amount": view.requirements.amount,
-            "asset": view.requirements.asset,
-        },
-        "instructions": crate::tools::common::approval_instructions(
-            &view.entry.approval_nonce,
-            view.profile,
-        ),
+    let mut approval =
+        crate::tools::common::approval_fields(view.entry, view.profile, view.chain_id);
+    approval["signer"] = json!(view.signer);
+    approval["summary"] = json!({
+        "payTo": view.requirements.pay_to,
+        "amount": view.requirements.amount,
+        "asset": view.requirements.asset,
     });
+    approval["instructions"] =
+        crate::tools::common::approval_instructions(&view.entry.approval_nonce, view.profile)
+            .into();
     if let Some(host) = view.endpoint_host {
         approval["endpoint_host"] = json!(host);
     }
@@ -5198,6 +5192,7 @@ mod tests {
                 "chain_id",
                 "endpoint_host",
                 "expires_at_unix_ms",
+                "expires_at_utc",
                 "instructions",
                 "profile",
                 "reason",

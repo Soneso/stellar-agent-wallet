@@ -1078,17 +1078,14 @@ impl WalletServer {
                 ),
             )?,
         };
-        let approval = serde_json::json!({
-            "approval_nonce": entry.approval_nonce,
-            "profile": &profile_name,
-            "chain_id": self.context.chain_id.caip2_str(),
-            "expires_at_unix_ms": entry.expires_at_unix_ms,
-            "reason": entry.reason,
-            "instructions": crate::tools::common::approval_instructions(
-                &entry.approval_nonce,
-                &profile_name,
-            ),
-        });
+        let mut approval = crate::tools::common::approval_fields(
+            &entry,
+            &profile_name,
+            self.context.chain_id.caip2_str(),
+        );
+        approval["instructions"] =
+            crate::tools::common::approval_instructions(&entry.approval_nonce, &profile_name)
+                .into();
         Ok(success(serde_json::json!({ "approval": approval })))
     }
 

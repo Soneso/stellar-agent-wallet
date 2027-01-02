@@ -801,14 +801,13 @@ impl WalletServer {
         contract: Option<&VerifiedSacPayment>,
         simulated: Option<&PreparedSacPayment>,
     ) -> Result<serde_json::Value, rmcp::ErrorData> {
-        Ok(json!({
-            "approval_nonce": entry.approval_nonce,
-            "profile": self.profile_name_for_approval(),
-            "chain_id": self.context.chain_id.caip2_str(),
-            "expires_at_unix_ms": entry.expires_at_unix_ms,
-            "reason": entry.reason,
-            "summary": payment_approval_summary(envelope_xdr, contract, simulated)?,
-        }))
+        let mut approval = crate::tools::common::approval_fields(
+            entry,
+            &self.profile_name_for_approval(),
+            self.context.chain_id.caip2_str(),
+        );
+        approval["summary"] = payment_approval_summary(envelope_xdr, contract, simulated)?;
+        Ok(approval)
     }
 
     /// Queues the approval that `outcome` requires for a toolset payment and

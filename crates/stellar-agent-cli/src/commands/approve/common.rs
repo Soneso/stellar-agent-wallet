@@ -16,6 +16,24 @@ use crate::common::{
     ResolvedProfileName, resolve_profile_name, validate_path_component_ascii_safe,
 };
 
+/// The use window belongs to a committed consent and can differ from the request lifetime.
+#[derive(Debug, serde::Serialize)]
+pub(super) struct ExecutionExpiry {
+    execution_expires_at_ms: u64,
+    execution_expires_at_utc: String,
+}
+
+impl ExecutionExpiry {
+    pub(super) fn new(execution_expires_at_ms: u64) -> Self {
+        Self {
+            execution_expires_at_ms,
+            execution_expires_at_utc: stellar_agent_core::timefmt::unix_ms_to_rfc3339(
+                execution_expires_at_ms,
+            ),
+        }
+    }
+}
+
 pub(crate) fn approval_store_dir() -> Result<PathBuf, WalletError> {
     default_approval_dir().map_err(|_| {
         WalletError::Approval(ApprovalFailure::StoreDirError {

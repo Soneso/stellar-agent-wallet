@@ -81,14 +81,14 @@ pub use stellar_agent_loopback_http::host_header::HostHeaderAllowlistLayer;
 pub use stellar_agent_loopback_http::origin_header::OriginHeaderAllowlistLayer;
 pub use stellar_agent_loopback_http::security_headers::SecurityHeadersLayer;
 pub use stellar_agent_loopback_http::{LoopbackFamily, PairBindError};
-// `stellar-agent-approval-remote` renders its pages with these items, so both
-// approval surfaces show an entry the same way.
+// Shared rendering components for the approval pages and the CLI.
 pub use templates::{
-    ConsentState, DETAIL_STYLE, DetailSurface, INBOX_STYLE, INCONSISTENT_MESSAGE,
-    INCONSISTENT_NOTICE, INCONSISTENT_RECORDED_NOTICE, SIMULATED_FEE_NOTE, approve_button_label,
-    escape_value, html_escape, kind_is_approvable, kind_pill, pending_json_value,
-    render_context_header_html, render_detail_page_with, render_expiry_html, render_inbox_shell,
-    render_not_found_page, render_rule_proposal_definition_html, render_summary_html,
+    AGENT_REFERENCE_LABEL, ConsentState, DETAIL_STYLE, DetailSurface, INBOX_STYLE,
+    INCONSISTENT_MESSAGE, INCONSISTENT_NOTICE, INCONSISTENT_RECORDED_NOTICE, SIMULATED_FEE_NOTE,
+    approve_button_label, escape_value, html_escape, kind_is_approvable, kind_pill,
+    pending_json_value, render_context_header_html, render_detail_page_with, render_expiry_html,
+    render_inbox_shell, render_not_found_page, render_rule_proposal_definition_html,
+    render_summary_html,
 };
 pub use web::APP_SHARED_JS;
 

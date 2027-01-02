@@ -143,9 +143,10 @@ pub const DETAIL_STYLE: &str = r"
 }
 ";
 
-// Only the inbox script receives this field. The CLI serializes the view directly.
+// The inbox script uses this name. The CLI exposes the reference as business_id.
 const AGENT_REFERENCE_KEY: &str = "agent_reference";
-const AGENT_REFERENCE_LABEL: &str = "Reference from the agent";
+/// Labels the agent reference in the inbox, on the passkey page, and in `approve list`.
+pub const AGENT_REFERENCE_LABEL: &str = "Reference from the agent";
 
 /// The entries as JSON for the inbox script, with agent references when available.
 ///

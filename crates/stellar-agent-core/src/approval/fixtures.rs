@@ -24,6 +24,20 @@ use stellar_xdr::{
 
 use super::store::PendingApproval;
 
+/// Checks both representations of a preparation or opt-in deadline.
+///
+/// # Panics
+///
+/// Panics if either field is absent or disagrees with the expected deadline.
+#[track_caller]
+pub fn assert_approval_expiry(approval: &serde_json::Value, expected_ms: u64) {
+    assert_eq!(approval["expires_at_unix_ms"], expected_ms);
+    assert_eq!(
+        approval["expires_at_utc"],
+        crate::timefmt::unix_ms_to_rfc3339(expected_ms)
+    );
+}
+
 /// A fresh approval nonce, which a toolset grant of a test takes as its ID.
 #[must_use]
 pub fn approval_nonce() -> String {

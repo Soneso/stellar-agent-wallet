@@ -271,8 +271,9 @@ impl WalletServer {
                 let message = format!(
                     "{warning}. The owner runs `{hint}` to record the \
                      clawback opt-in for asset {code} (issuer {issuer}; opt-in expires at \
-                     {opt_in_expires} unix ms), then re-invoke stellar_trustline. Review pending \
+                     {expires_utc}), then re-invoke stellar_trustline. Review pending \
                      approvals with `stellar-agent approve list --profile {word}`.",
+                    expires_utc = stellar_agent_core::timefmt::unix_ms_to_rfc3339(opt_in_expires),
                     hint = stellar_agent_core::approval::approve_hint(&opt_in_nonce, &profile_name),
                     word = stellar_agent_core::profile::name::shell_word(&profile_name),
                     code = resolved.code,
@@ -530,22 +531,19 @@ impl WalletServer {
                     ),
                 ) {
                     Ok(entry) => {
-                        let approval_expires = entry.expires_at_unix_ms;
-                        let approval_nonce = entry.approval_nonce.clone();
-                        Some(json!({
-                            "approval_nonce": approval_nonce,
-                            "profile": &profile_name,
-                            "chain_id": self.context.chain_id.caip2_str(),
-                            "expires_at_unix_ms": approval_expires,
-                            "reason": entry.reason,
-                            "summary": {
-                                "asset_code": &resolved.code,
-                                "asset_issuer": redact_strkey_first5_last5(&resolved.issuer),
-                                "limit_stroops": limit_stroops.map(|v| v.to_string()),
-                                "simulated_fee_stroops": total_fee_stroops.to_string(),
-                                "simulated_seq_num": source_sequence + 1,
-                            }
-                        }))
+                        let mut approval = crate::tools::common::approval_fields(
+                            &entry,
+                            &profile_name,
+                            self.context.chain_id.caip2_str(),
+                        );
+                        approval["summary"] = json!({
+                            "asset_code": &resolved.code,
+                            "asset_issuer": redact_strkey_first5_last5(&resolved.issuer),
+                            "limit_stroops": limit_stroops.map(|v| v.to_string()),
+                            "simulated_fee_stroops": total_fee_stroops.to_string(),
+                            "simulated_seq_num": source_sequence + 1,
+                        });
+                        Some(approval)
                     }
                     Err(error) => return error.into_result(),
                 }
@@ -1359,10 +1357,10 @@ pub(crate) mod tests {
             message,
             format!(
                 "issuer-clawback-enabled \u{2014} this issuer can recover tokens from your trustline. The owner runs `stellar-agent approve --id {} --profile 'it'\"'\"'s mine'` to \
-                 record the clawback opt-in for asset USDC (issuer GBBD4...LFLA5; opt-in expires at {} \
-                 unix ms), then re-invoke stellar_trustline. Review pending approvals with \
+                 record the clawback opt-in for asset USDC (issuer GBBD4...LFLA5; opt-in expires at {}), then re-invoke stellar_trustline. Review pending approvals with \
                  `stellar-agent approve list --profile 'it'\"'\"'s mine'`.",
-                opt_in.approval_nonce, opt_in.expires_at_unix_ms
+                opt_in.approval_nonce,
+                stellar_agent_core::timefmt::unix_ms_to_rfc3339(opt_in.expires_at_unix_ms)
             )
         );
         let mut store = PendingApprovalStore::open(override_store_path).unwrap();

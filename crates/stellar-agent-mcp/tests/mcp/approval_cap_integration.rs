@@ -1898,7 +1898,7 @@ async fn payment_approval_delay_on_route(toolset: bool) {
             .unwrap();
         assert_eq!(entry.created_at_unix_ms, evaluated);
         assert_eq!(entry.expires_at_unix_ms, end);
-        assert_eq!(approval["expires_at_unix_ms"], end);
+        stellar_agent_core::approval::fixtures::assert_approval_expiry(approval, end);
         assert_eq!(entry.reason.as_deref(), Some("review"));
     }
     let path = h.approval_dir.path().join(format!("{}.toml", h.name));

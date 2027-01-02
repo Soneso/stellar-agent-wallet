@@ -340,13 +340,13 @@ impl WalletServer {
                         &approval.request,
                     ),
                 ) {
-                    Ok(entry) => Some(json!({
-                        "approval_nonce": entry.approval_nonce,
-                        "profile": &profile_name,
-                        "chain_id": self.context.chain_id.caip2_str(),
-                        "expires_at_unix_ms": entry.expires_at_unix_ms,
-                        "reason": entry.reason,
-                        "summary": {
+                    Ok(entry) => {
+                        let mut approval = crate::tools::common::approval_fields(
+                            &entry,
+                            &profile_name,
+                            self.context.chain_id.caip2_str(),
+                        );
+                        approval["summary"] = json!({
                             "balance_id_hex72": &preview.balance_id_hex72,
                             "balance_id_strkey": &preview.balance_id_strkey,
                             "asset": &asset_str,
@@ -354,8 +354,9 @@ impl WalletServer {
                             "source": &source,
                             "simulated_fee_stroops": total_fee_stroops.to_string(),
                             "simulated_seq_num": source_sequence.saturating_add(1),
-                        }
-                    })),
+                        });
+                        Some(approval)
+                    }
                     Err(error) => return error.into_result(),
                 }
             } else {

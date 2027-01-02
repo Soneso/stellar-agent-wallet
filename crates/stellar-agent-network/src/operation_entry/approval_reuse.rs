@@ -38,9 +38,10 @@ pub enum ApprovalWinnerError {
 /// The entry is work that still needs verification. It grants no consent. The
 /// caller must hold the producer guard and the inbox lock.
 ///
-/// An entry with a recorded consent is valid during the execution interval of
-/// that consent, any other during its signed waiting interval. `interval` can
-/// only narrow this. `now` is one clock reading for all checks.
+/// Without authenticated consent, the signed waiting interval applies.
+/// With consent, an intent can outlast that interval, but an envelope's
+/// execution window ends no later than its signed waiting deadline.
+/// `interval` can only narrow these bounds. `now` is one reading for all checks.
 ///
 /// A payment recovery binding is compared with this operation before its expiry
 /// is observed or stored, so a foreign binding changes nothing.
@@ -143,10 +144,11 @@ pub fn validate_approval_winner(
     let execution = entry
         .attestation_blob_b64
         .as_ref()
-        .and(record.consent.as_ref());
+        .and(record.consent.as_ref())
+        .zip(record.execution_end());
     let (start, end) = execution.map_or(
         (entry.created_at_unix_ms, entry.expires_at_unix_ms),
-        |consent| (consent.consent_at_ms, consent.execution_expires_at_ms),
+        |(consent, end)| (consent.consent_at_ms, end),
     );
     if execution.is_none() || interval.is_some() {
         inbox
