@@ -23,7 +23,6 @@ import json
 import os
 import pathlib
 import re
-import socket
 import subprocess
 import sys
 import tempfile
@@ -267,10 +266,7 @@ def listing(workflow):
 
 
 def closed_port(world, scheme="http"):
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    world.args["--api-url"] = f"{scheme}://127.0.0.1:{port}"
+    world.args["--api-url"] = f"{scheme}://127.0.0.1:1"
 
 
 def arg(name, value):

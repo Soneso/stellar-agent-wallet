@@ -47,7 +47,7 @@ fn project(view: &ApprovalView) -> RevocationView {
         .to_owned(),
         expired: view.expired,
         waiting_expires_at_ms: record.waiting_expires_at_ms,
-        execution_expires_at_ms: record.consent.as_ref().map(|c| c.execution_expires_at_ms),
+        execution_expires_at_ms: record.execution_end(),
         consent_at_ms: record.consent.as_ref().map(|c| c.consent_at_ms),
         revoked_at_ms: record.revoked_at_ms,
         closed_at_ms: record.closed_at_ms,
@@ -1320,14 +1320,7 @@ pub(super) mod tests {
             };
             let denied = scenario == "serve-closed"
                 || (matches!(scenario, "serve-live" | "serve-expired") && consented);
-            let view = f.view();
-            let expiry = view
-                .record
-                .consent
-                .as_ref()
-                .map_or(view.record.waiting_expires_at_ms, |consent| {
-                    consent.execution_expires_at_ms
-                });
+            let expiry = f.entry.expires_at_unix_ms;
             let access = f.access();
             let before = f.bytes();
             let unchanged = f.unchanged_sections();
@@ -1432,9 +1425,18 @@ pub(super) mod tests {
     #[serial_test::serial(clock)]
     #[serial_test::serial]
     fn revocation_surfaces_preserve_windows_and_noops() {
-        for state in ["pending", "consented", "consumed"] {
+        for (kind, state) in [
+            (ApprovedKind::Payment, "pending"),
+            (ApprovedKind::Payment, "consented"),
+            (ApprovedKind::Payment, "consumed"),
+            (ApprovedKind::X402Payment, "consented"),
+        ] {
             for expired in [false, true] {
-                let mut f = Fixture::new();
+                let mut f = Fixture::of(kind);
+                let expiry = f.entry.expires_at_unix_ms;
+                let late = (kind == ApprovedKind::X402Payment).then(|| {
+                    stellar_agent_core::approval::protected_fixtures::late_consent_clock(&f.entry)
+                });
                 if state != "pending" {
                     f.consent();
                 }
@@ -1444,13 +1446,9 @@ pub(super) mod tests {
                     f.store.mint_authorization(f.core.profile(), &mint).unwrap();
                 }
                 let before = f.view();
-                let expiry = before
-                    .record
-                    .consent
-                    .as_ref()
-                    .map_or(before.record.waiting_expires_at_ms, |c| {
-                        c.execution_expires_at_ms
-                    });
+                if let Some((at, _)) = late {
+                    assert_eq!(before.record.consent.as_ref().unwrap().consent_at_ms, at);
+                }
                 f.clock.set(if expired { expiry } else { expiry - 1 });
                 let bytes = f.bytes();
                 let sections = f.unchanged_sections();
@@ -1470,11 +1468,7 @@ pub(super) mod tests {
                 );
                 assert_eq!(
                     result.execution_expires_at_ms,
-                    before
-                        .record
-                        .consent
-                        .as_ref()
-                        .map(|c| c.execution_expires_at_ms)
+                    (state != "pending").then_some(expiry)
                 );
                 assert_eq!(f.unchanged_sections(), sections);
                 assert_eq!(f.view().record.consumed_at_ms, before.record.consumed_at_ms);
@@ -2895,7 +2889,7 @@ pub(super) mod tests {
         for shown in ["<h1>Request blocked</h1>", BLOCKED, "href=\"/inbox\""] {
             assert!(html.contains(shown), "{shown}: {html}");
         }
-        for absent in ["<script", "<button", nonce] {
+        for absent in ["<script", "<button", "revoke-note", nonce] {
             assert!(!html.contains(absent), "{absent}: {html}");
         }
     }
@@ -2914,7 +2908,9 @@ pub(super) mod tests {
             let (listener, browser) = Browser::start(&f, signed).await;
             let html = browser.page(&f.entry.approval_nonce).await;
             for marker in [
+                "id=\"presence-reject\"",
                 "id=\"revoke-btn\"",
+                r#"<p id="revoke-note">Reject and Block both refuse this request. Block also closes its record in the wallet, so that it can never be approved. Nothing is approved yet.</p>"#,
                 "id=\"revoke-data\"",
                 "/static/revoke.js",
                 "/static/revoke.css",

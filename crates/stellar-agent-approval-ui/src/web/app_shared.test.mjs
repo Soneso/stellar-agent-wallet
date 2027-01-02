@@ -567,6 +567,25 @@ for (const [server, script, url] of [
   ["loopback", "./app.js", "/pending.json?include_expired=0"],
   ["remote", "../../../stellar-agent-approval-remote/src/web/app.js", "/pending.json"],
 ]) {
+  test(`the ${server} inbox keeps the agent reference on its own row across polls`, async () => {
+    const id = '</script><b>"approved"</b>';
+    const page = inboxPage(script, { pending: [{ ...WAITING, agent_reference: id }] }, [
+      () => jsonReply(200, { pending: [WAITING], settled: [] }),
+      () => jsonReply(200, { pending: [{ ...WAITING, agent_reference: "second" }], settled: [] }),
+    ]);
+    const main = () => page.byId.inbox.children[0].children[1].children;
+    assert.equal(main().length, 3);
+    const reference = main()[2];
+    assert.equal(reference.textContent, 'Reference from the agent: "</script><b>\\"approved\\"</b>"');
+    assert.equal(reference.className, "ap-meta agent-reference");
+    assert.equal(resolved(reference.className.split(" "), "overflow-wrap"), "anywhere");
+    assert.deepEqual(rows(page, "inbox"), ["/approval/W"]);
+    await poll(page);
+    assert.equal(main().length, 2);
+    await poll(page);
+    assert.equal(main()[2].textContent, 'Reference from the agent: "second"');
+  });
+
   test(`the ${server} inbox counts in its title and keeps the name of the wallet`, async () => {
     const page = inboxPage(script, { pending: [WAITING, WAITING] }, [
       () => jsonReply(200, { pending: [WAITING], settled: [] }),

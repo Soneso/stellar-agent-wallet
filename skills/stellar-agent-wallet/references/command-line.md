@@ -33,9 +33,8 @@ If the rules ask for an approval, the command waits until the owner approves in 
 browser with their passkey. Tell them before you start it, and give the command time.
 
 If it ends early, do not repeat it at once. Look up the payment as below.
-If `operation.approval.state` is `revoked` or
-`stellar-agent approve status APPROVAL_ID --profile main` reports `rejected`,
-the owner said no: stop and ask what they want instead.
+If `operation.approval.state` is `rejected` or `revoked`, the owner said no.
+Stop and ask what they want instead. Another request needs another `--business-id`.
 If `operation.approval.state` is `invalidated`, nothing was sent. Tell the owner and,
 if they still want the payment, prepare it again with another `--business-id`.
 After a signer change, use the newly enrolled source account.

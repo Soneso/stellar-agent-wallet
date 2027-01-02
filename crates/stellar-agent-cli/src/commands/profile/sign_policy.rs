@@ -14,8 +14,9 @@
 //!    it binds to this installation.
 //! 2. [`prepare_policy`] refuses a body that the loader would refuse. This runs
 //!    before a seed is read, so a refused body never exposes the owner seed.
-//! 3. Show the prepared rules and confirm them before reading a seed. Recheck
-//!    the file, profile, enrolled owner, and pin after the wait.
+//! 3. Check that each owner key variable holds a value, show the prepared rules,
+//!    and confirm them before a seed is decoded or used. Recheck the file,
+//!    profile, enrolled owner, and pin after the wait.
 //! 4. The seed is compared with the enrolled owner. A signature from another
 //!    seed would make a file that the engine rejects.
 //! 5. [`publish_signed_policy`] advances an existing policy pin and then
@@ -36,8 +37,8 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use super::policy_authoring::{
-    PolicyPathSource, RESTART, Recheck, Start, TOTAL_RESTART, has_total_budget, installed_path,
-    raw_refusal, render_refusal, replaces_installed, write_note, write_notes,
+    Failure, PolicyPathSource, Recheck, Start, TOTAL_RESTART, has_total_budget, installed_path,
+    publication_steps, raw_refusal, render_refusal, replaces_installed, write_note, write_notes,
 };
 use crate::common::spending_preview::{SpendingPreview, write_preview_text};
 use crate::common::tty::{read_line_from_terminal, stdin_and_stderr_are_terminals};
@@ -53,9 +54,9 @@ use keyring_core::Entry as KeyringEntry;
 use serde::Serialize;
 
 use super::key_ops::{OwnerKeyReadError, read_enrolled_owner_pubkey};
-use super::owner_seed::OwnerSeedError;
 #[cfg(not(test))]
 use super::owner_seed::with_owner_seed;
+use super::owner_seed::{OwnerSeedError, check_owner_seed_presence};
 use crate::common::seed::{SeedError, with_seed_text};
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
@@ -89,6 +90,10 @@ use crate::common::{render, resolve_profile_name};
 const CONFIRM_PROMPT: &str = "Sign these rules? Type yes: ";
 /// A missing terminal and a failed read both require a new confirmation.
 const CONFIRMATION_REQUIRED: &str = "sign_policy.confirmation_required";
+/// Missing and invalid keys share the same refusal across signing commands.
+pub(super) const INVALID_OWNER_SEED: &str = "sign_policy.invalid_owner_seed";
+/// Both prompted and environment keys can fail to unlock in memory.
+pub(super) const OWNER_SEED_UNLOCK_FAILED: &str = "sign_policy.owner_seed_unlock_failed";
 /// Both signing commands accept the same two ways to confirm.
 const CONFIRMATION_RETRY: &str =
     "Run the command again in a terminal or pass --yes to sign without a question.";
@@ -316,10 +321,13 @@ where
         owner_source: OwnerKeySource::Keyring,
         window_path: &window_path,
     };
-    if let Err((code, detail)) = publish(&load, &rendered, atomic_write_string, None) {
-        return render_refusal(raw_refusal((code, detail)), preview.shown());
-    }
+    let pin_advanced = match publish(&load, &rendered, atomic_write_string, None) {
+        Ok(advanced) => advanced,
+        Err(failure) => return render_refusal(raw_refusal(failure), preview.shown()),
+    };
+    let protected = profile.protection_requirements().is_protected();
 
+    let approvals_ended = protected && pin_advanced;
     let mut next_steps = Vec::new();
     if installed {
         if rotating && enrolled_pubkey != derived_pubkey {
@@ -328,14 +336,14 @@ where
                 enroll_owner_key_command_with_env(&profile_name, &args.secret_env)
             ));
         }
-        if rotating && profile.protection_requirements().is_protected() {
+        if rotating && protected {
             next_steps.push(format!(
                 "Run `{}` to bind the signer to the new owner.",
                 bind_signer_command_with_env(&profile_name, &args.secret_env)
             ));
         }
-        next_steps.push(RESTART.to_owned());
     }
+    next_steps.extend(publication_steps(approvals_ended, installed));
     write_notes(
         stderr,
         rotating.then_some(("New owner", owner_address.as_str())),
@@ -384,7 +392,8 @@ pub(super) struct SignedRules {
     pub(super) warnings: Vec<String>,
 }
 
-/// Confirm the prepared text and recheck all inputs before opening either owner key.
+/// Checks that each owner key variable holds a value, confirms the prepared text,
+/// and rechecks all inputs before opening either owner key.
 pub(super) async fn confirm_and_sign(
     preview: &mut SpendingPreview<'_>,
     recheck: &Recheck<'_>,
@@ -405,9 +414,17 @@ pub(super) async fn confirm_and_sign(
         PinState::Present(pin) => Some(pin.owner()),
         PinState::Absent => None,
     };
-    show_rules(preview, recheck, pinned_owner, &mut signing)?;
+    let refuse = |error: OwnerSignError| error.refusal(&signing, enrolled_pubkey, pinned_owner);
+    check_owner_seed_presence(signing.secret_env)
+        .map_err(|error| refuse(OwnerSignError::Seed(error)))?;
+    if let Some(previous) = signing.previous {
+        check_owner_seed_presence(previous)
+            .map_err(|error| refuse(OwnerSignError::PreviousSeed(error)))?;
+    }
+    let mut header = show_rules(preview, recheck, pinned_owner, &mut signing)?;
     if !signing.yes {
-        write_preview_text(preview.out, CONFIRM_PROMPT).map_err(raw_refusal)?;
+        header.push_str(CONFIRM_PROMPT);
+        write_preview_text(preview.out, &header).map_err(raw_refusal)?;
         let answer = match read_line("sign-policy-confirmation").await {
             Ok(answer) => answer,
             Err(error) => {
@@ -431,7 +448,7 @@ pub(super) async fn confirm_and_sign(
     recheck.revalidate(&load_profile, &mut |path| std::fs::read_to_string(path))?;
     check_installation()?;
     let profile = &start.profile;
-    let (signed_document, derived_pubkey, sig, d) = match sign_policy_with_owner_seeds(
+    let (signed_document, derived_pubkey, sig, d) = sign_policy_with_owner_seeds(
         signing.secret_env,
         profile.wallet.mlock_required,
         profile.wallet.unlock_ttl_seconds,
@@ -445,68 +462,7 @@ pub(super) async fn confirm_and_sign(
         }),
     )
     .await
-    {
-        Ok(pair) => pair,
-        Err(OwnerSignError::Policy(error)) => {
-            return Err(Envelope::err_raw(error.wire_code(), error.to_string()));
-        }
-        Err(OwnerSignError::Env(msg)) => {
-            return Err(Envelope::err_raw("sign_policy.invalid_owner_seed", msg));
-        }
-        Err(OwnerSignError::Unlock(msg)) => {
-            return Err(Envelope::err_raw(
-                "sign_policy.owner_seed_unlock_failed",
-                msg,
-            ));
-        }
-        Err(OwnerSignError::Mismatch { derived }) => {
-            let derived_address = stellar_strkey::ed25519::PublicKey(derived)
-                .to_string()
-                .to_string();
-            let enrolled_fingerprint = owner_key_fingerprint(&enrolled_pubkey);
-            let derived_fingerprint = owner_key_fingerprint(&derived);
-            return Err(Envelope::err_raw(
-                "sign_policy.owner_key_mismatch",
-                format!(
-                    "the key in '{}' belongs to owner {derived_address} (fingerprint {derived_fingerprint}), \
-                     but the enrolled owner has fingerprint {enrolled_fingerprint}; \
-                     a policy signed with this key would be rejected by the engine. Supply the \
-                     key of the enrolled owner. No file was written. {}",
-                    signing.secret_env,
-                    change_owner_hint()
-                ),
-            ));
-        }
-        Err(OwnerSignError::PreviousMismatch { derived, expected }) => {
-            let derived_address = stellar_strkey::ed25519::PublicKey(derived)
-                .to_string()
-                .to_string();
-            let from_pin = pinned_owner == Some(expected);
-            let expected_identity = if from_pin {
-                stellar_strkey::ed25519::PublicKey(expected)
-                    .to_string()
-                    .to_string()
-            } else {
-                format!("fingerprint {}", owner_key_fingerprint(&expected))
-            };
-            let source = if from_pin {
-                "the owner the installation's policy pin names"
-            } else if pinned_owner.is_some() {
-                "the enrolled owner, as the policy pin already names the new owner"
-            } else {
-                "the enrolled owner, as no policy pin exists"
-            };
-            return Err(Envelope::err_raw(
-                "sign_policy.owner_key_mismatch",
-                format!(
-                    "the key in '{}' belongs to owner {derived_address}, but the previous \
-                     owner of this rotation is {expected_identity}, {source}. Supply the \
-                     key of that owner. No file was written.",
-                    signing.previous.unwrap_or_default()
-                ),
-            ));
-        }
-    };
+    .map_err(|error| error.refusal(&signing, enrolled_pubkey, pinned_owner))?;
     let owner_address = stellar_strkey::ed25519::PublicKey(derived_pubkey)
         .to_string()
         .to_string();
@@ -533,7 +489,7 @@ fn show_rules(
     recheck: &Recheck<'_>,
     pinned: Option<[u8; 32]>,
     signing: &mut Signing<'_>,
-) -> Result<(), Envelope<()>> {
+) -> Result<String, Envelope<()>> {
     let start = recheck.start;
     let enrolled = recheck.enrolled;
     let summary = summarize_for_profile(
@@ -569,11 +525,8 @@ fn show_rules(
         signing.warnings.push(TOTAL_RESTART.to_owned());
     }
     details.extend_from_slice(&signing.warnings);
-    write_preview_text(
-        preview.out,
-        &render::preview_lines(&lines, render::escape_for_terminal),
-    )
-    .map_err(raw_refusal)?;
+    let header = render::preview_lines(&lines, render::escape_for_terminal);
+    write_preview_text(preview.out, &header).map_err(raw_refusal)?;
     let tail = render::preview_lines(&details, render::signing_detail_for_terminal);
     lines.extend(details);
     let mut fields = vec![("signing_details", lines.into())];
@@ -583,11 +536,12 @@ fn show_rules(
     preview
         .show_with(Some(&summary), None, &fields, OutputFormat::Table)
         .map_err(raw_refusal)?;
-    write_preview_text(preview.out, &tail).map_err(raw_refusal)
+    write_preview_text(preview.out, &tail).map_err(raw_refusal)?;
+    Ok(header)
 }
 
 /// Advances the pin to the signed policy and replaces the file, in the order
-/// that [`publish_signed_policy`] guarantees.
+/// that [`publish_signed_policy`] guarantees. Returns whether the pin advanced.
 ///
 /// # Errors
 ///
@@ -600,34 +554,32 @@ pub(super) fn publish(
     rendered: &str,
     replace: impl FnOnce(&std::path::Path, &str) -> io::Result<()>,
     enablement_recovery: Option<&str>,
-) -> Result<(), (&'static str, String)> {
-    publish_signed_policy(load, rendered, replace)
-        .map(|_| ())
-        .map_err(|error| match error {
-            PublishError::Policy(e) => (
-                e.wire_code(),
-                format!(
-                    "the installation's policy pin cannot advance to the signed policy file {} \
-                     ({e}). No file was written.{}",
-                    load.path.display(),
-                    enablement_recovery
-                        .map(|step| format!(" {step}"))
-                        .unwrap_or_default()
-                ),
+) -> Result<bool, Failure> {
+    publish_signed_policy(load, rendered, replace).map_err(|error| match error {
+        PublishError::Policy(e) => (
+            e.wire_code(),
+            format!(
+                "the installation's policy pin cannot advance to the signed policy file {} \
+                 ({e}). No file was written.{}",
+                load.path.display(),
+                enablement_recovery
+                    .map(|step| format!(" {step}"))
+                    .unwrap_or_default()
             ),
-            PublishError::Write {
-                error,
-                pin_advanced,
-            } => {
-                // On first use provisioning already wrote the pin before publication.
-                write_failure(
-                    load.path,
-                    &error,
-                    pin_advanced || enablement_recovery.is_some(),
-                    enablement_recovery.unwrap_or(SIGN_POLICY_RECOVERY),
-                )
-            }
-        })
+        ),
+        PublishError::Write {
+            error,
+            pin_advanced,
+        } => {
+            // On first use provisioning already wrote the pin before publication.
+            write_failure(
+                load.path,
+                &error,
+                pin_advanced || enablement_recovery.is_some(),
+                enablement_recovery.unwrap_or(SIGN_POLICY_RECOVERY),
+            )
+        }
+    })
 }
 
 /// The code of a policy body that cannot be signed, and of a signed text that
@@ -993,10 +945,8 @@ pub(super) fn change_owner_hint() -> String {
 /// Why the owner signing failed.
 pub(super) enum OwnerSignError {
     Policy(stellar_agent_core::policy::PolicyError),
-    /// The variable is not set or holds no valid `S...` seed.
-    Env(String),
-    /// The seed could not be unlocked in memory.
-    Unlock(String),
+    Seed(OwnerSeedError),
+    PreviousSeed(OwnerSeedError),
     /// The seed belongs to an owner other than the enrolled one.
     Mismatch {
         derived: [u8; 32],
@@ -1009,24 +959,78 @@ pub(super) enum OwnerSignError {
     },
 }
 
+impl OwnerSignError {
+    fn refusal(
+        self,
+        signing: &Signing<'_>,
+        enrolled_pubkey: [u8; 32],
+        pinned_owner: Option<[u8; 32]>,
+    ) -> Envelope<()> {
+        let seed_refusal = |error: OwnerSeedError, flag: &str| {
+            let code = match error {
+                OwnerSeedError::NotSet | OwnerSeedError::Invalid => INVALID_OWNER_SEED,
+                OwnerSeedError::Unlock(_) => OWNER_SEED_UNLOCK_FAILED,
+            };
+            Envelope::err_raw(code, error.message(flag))
+        };
+        match self {
+            Self::Policy(error) => Envelope::err_raw(error.wire_code(), error.to_string()),
+            Self::Seed(error) => seed_refusal(error, "--secret-env"),
+            Self::PreviousSeed(error) => seed_refusal(error, "--previous-owner-secret-env"),
+            Self::Mismatch { derived } => {
+                let derived_address = stellar_strkey::ed25519::PublicKey(derived)
+                    .to_string()
+                    .to_string();
+                let enrolled_fingerprint = owner_key_fingerprint(&enrolled_pubkey);
+                let derived_fingerprint = owner_key_fingerprint(&derived);
+                Envelope::err_raw(
+                    "sign_policy.owner_key_mismatch",
+                    format!(
+                        "the key in '{}' belongs to owner {derived_address} (fingerprint {derived_fingerprint}), \
+                         but the enrolled owner has fingerprint {enrolled_fingerprint}; \
+                         a policy signed with this key would be rejected by the engine. Supply the \
+                         key of the enrolled owner. No file was written. {}",
+                        signing.secret_env,
+                        change_owner_hint()
+                    ),
+                )
+            }
+            Self::PreviousMismatch { derived, expected } => {
+                let derived_address = stellar_strkey::ed25519::PublicKey(derived)
+                    .to_string()
+                    .to_string();
+                let from_pin = pinned_owner == Some(expected);
+                let expected_identity = if from_pin {
+                    stellar_strkey::ed25519::PublicKey(expected)
+                        .to_string()
+                        .to_string()
+                } else {
+                    format!("fingerprint {}", owner_key_fingerprint(&expected))
+                };
+                let source = if from_pin {
+                    "the owner the installation's policy pin names"
+                } else if pinned_owner.is_some() {
+                    "the enrolled owner, as the policy pin already names the new owner"
+                } else {
+                    "the enrolled owner, as no policy pin exists"
+                };
+                Envelope::err_raw(
+                    "sign_policy.owner_key_mismatch",
+                    format!(
+                        "the key in '{}' belongs to owner {derived_address}, but the previous \
+                         owner of this rotation is {expected_identity}, {source}. Supply the \
+                         key of that owner. No file was written.",
+                        signing.previous.unwrap_or_default()
+                    ),
+                )
+            }
+        }
+    }
+}
+
 impl From<OwnerSeedError> for OwnerSignError {
     fn from(error: OwnerSeedError) -> Self {
-        match error {
-            // The operator may have passed the seed itself instead of a
-            // variable name, so the message does not repeat the value of the
-            // flag.
-            OwnerSeedError::NotSet => Self::Env(
-                "--secret-env or --previous-owner-secret-env names an environment variable \
-                 that is not set"
-                    .to_owned(),
-            ),
-            OwnerSeedError::Invalid => Self::Env(
-                "--secret-env or --previous-owner-secret-env names an environment variable \
-                 that does not hold a valid secret key (S...)"
-                    .to_owned(),
-            ),
-            OwnerSeedError::Unlock(message) => Self::Unlock(message),
-        }
+        Self::Seed(error)
     }
 }
 
@@ -1115,7 +1119,11 @@ async fn sign_policy_with_owner_seeds(
                             .map_err(OwnerSignError::Policy)
                         },
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| match error {
+                        OwnerSignError::Seed(seed) => OwnerSignError::PreviousSeed(seed),
+                        other => other,
+                    })?;
                     doc["owner_rotation"] = toml_edit::Item::Table(table);
                     raw = doc.to_string();
                 }
@@ -1240,6 +1248,7 @@ pub(super) mod tests {
         reason = "test-only assertions"
     )]
 
+    use super::super::policy_authoring::{APPROVALS_ENDED, RESTART};
     use serial_test::serial;
     use stellar_agent_core::hex::encode as to_hex;
     use stellar_agent_core::policy::PolicyError;
@@ -1258,6 +1267,9 @@ pub(super) mod tests {
     use stellar_agent_core::policy::v1::verified::read_pin_without_creating;
 
     const PROFILE_NAME: &str = "sign-policy-test";
+
+    // The header, summary, details, and question each take one write.
+    const PREVIEW_WRITES: usize = 4;
 
     /// Both commands show the same answer immediately after the question.
     pub(in crate::commands::profile) const CANCELED_END: &str =
@@ -1560,6 +1572,10 @@ pub(super) mod tests {
         }
     }
 
+    // Reach the preview with a value that would fail decoding after confirmation.
+    const PREVIEW_VAR: &str = "SIGN_POLICY_PREVIEW_TEST";
+    const DUMMY_SEED: &str = "not a seed";
+
     fn unique_var(tag: &str) -> String {
         format!("SIGN_POLICY_TEST_{tag}_{}", std::process::id())
     }
@@ -1600,11 +1616,18 @@ pub(super) mod tests {
         .await
     }
 
+    fn expected_header(network: &str, path: &std::path::Path) -> String {
+        format!(
+            "Profile: {PROFILE_NAME}\nNetwork: {network}\nFile: {}\n",
+            render::escape_for_terminal(&path.display().to_string())
+        )
+    }
+
     #[tokio::test]
     #[serial]
     async fn preview_and_question_precede_both_owner_seeds() {
         let _tty = test_tty(true, true);
-        for rotate in [false, true] {
+        for (rotate, yes) in [(false, false), (true, false), (false, true)] {
             let fixture = Fixture::with(
                 || profile_for(PROFILE_NAME),
                 &policy_body(PROFILE_NAME),
@@ -1613,7 +1636,8 @@ pub(super) mod tests {
             let var = unique_var("CONFIRM");
             let _key = EnvGuard::set(var.clone(), &owner_seed());
             let mut arguments = args(&fixture.path, &var);
-            arguments.yes = false;
+            arguments.yes = yes;
+            let header = expected_header("stellar:testnet", &fixture.path);
             let new_var = unique_var("NEXT\x1b");
             let _new = EnvGuard::set(new_var.clone(), &seed_material([42; 32]).0);
             if rotate {
@@ -1622,7 +1646,7 @@ pub(super) mod tests {
             }
             let mut stderr = TestStderr::default();
             let buffer = stderr.buffer.clone();
-            let _trap = SecretTrapGuard::arm();
+            let trap = (!yes).then(SecretTrapGuard::arm);
             render::take_rendered_for_test();
             let status = run_with_dependencies(
                 &arguments,
@@ -1630,6 +1654,7 @@ pub(super) mod tests {
                 || Ok(()),
                 &mut stderr,
                 async |_| {
+                    assert!(!yes);
                     let preview = buffer.text();
                     assert!(preview.contains("Spending summary"));
                     for expected in [
@@ -1642,14 +1667,19 @@ pub(super) mod tests {
                         preview.contains("new owner: known only after the key is read"),
                         rotate
                     );
-                    assert!(preview.ends_with("Sign these rules? Type yes: "));
-                    drop(_trap);
+                    assert!(preview.ends_with(&format!("{header}{CONFIRM_PROMPT}")));
+                    drop(trap);
                     Ok(Some("yes\r\n".into()))
                 },
             )
             .await;
             let output = render::take_rendered_for_test().remove(0);
             assert_eq!(status, 0, "{output}");
+            let text = buffer.text();
+            assert!(text.starts_with(&header));
+            if yes {
+                assert_eq!(text.matches(&header).count(), 1);
+            }
             let steps = &output["data"]["next_steps"];
             if rotate {
                 let address = seed_material([42; 32]).2;
@@ -1679,6 +1709,7 @@ pub(super) mod tests {
     #[tokio::test]
     #[serial]
     async fn only_exact_yes_confirms_the_preview() {
+        let _key = EnvGuard::set(PREVIEW_VAR.into(), DUMMY_SEED);
         let _trap = SecretTrapGuard::arm();
         let _tty = test_tty(true, true);
         let fixture = Fixture::with(provisioning_profile, &provisioning_body(false), true);
@@ -1686,11 +1717,11 @@ pub(super) mod tests {
         let before = fixture.contents();
         let pin = || read_pin_without_creating(&fixture.window, &fixture.profile).unwrap();
         let pinned = pin();
-        let mut arguments = args(&fixture.path, "UNUSED");
+        let mut arguments = args(&fixture.path, PREVIEW_VAR);
         arguments.profile = Some("operator".into());
         arguments.yes = false;
-        // The header, summary, details, and question each take one write.
-        const NOTICE_WRITE: usize = 5;
+        // The cancellation notice follows the question.
+        const NOTICE_WRITE: usize = PREVIEW_WRITES + 1;
         for (answer, fail_from) in [
             (Ok(Some("no")), None),
             (Ok(Some("no")), Some(NOTICE_WRITE)),
@@ -1747,12 +1778,14 @@ pub(super) mod tests {
         );
         let var = unique_var("AUTOMATED");
         let _key = EnvGuard::set(var.clone(), &owner_seed());
-        let mut arguments = args(&fixture.path, &var);
-        for (stdin, stderr, yes) in [
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
+        let unset = unique_var("UNSET");
+        for (stdin, stderr, yes, name) in [
+            (true, false, false, &var),
+            (false, true, false, &var),
+            (false, true, false, &unset),
+            (false, false, true, &var),
         ] {
+            let mut arguments = args(&fixture.path, name);
             let _tty = test_tty(stdin, stderr);
             arguments.yes = yes;
             let _trap = (!yes).then(SecretTrapGuard::arm);
@@ -1781,11 +1814,12 @@ pub(super) mod tests {
     #[serial]
     async fn changes_during_confirmation_refuse_before_the_seed() {
         let _tty = test_tty(true, true);
+        let _key = EnvGuard::set(PREVIEW_VAR.into(), DUMMY_SEED);
         let _trap = SecretTrapGuard::arm();
         for change in ["file", "profile", "deleted profile", "owner", "pin"] {
             let fixture = Fixture::with(provisioning_profile, &provisioning_body(false), true);
             fixture.pin(7, fixture.digest(), owner_public());
-            let mut arguments = args(&fixture.path, "UNUSED");
+            let mut arguments = args(&fixture.path, PREVIEW_VAR);
             arguments.profile = Some("operator".into());
             arguments.yes = false;
             let profiles = stellar_agent_core::profile::schema::default_profile_dir().unwrap();
@@ -1846,24 +1880,32 @@ pub(super) mod tests {
     #[tokio::test]
     #[serial]
     async fn unwritable_signing_preview_stops_before_the_seed() {
+        let _key = EnvGuard::set(PREVIEW_VAR.into(), DUMMY_SEED);
         let _trap = SecretTrapGuard::arm();
+        let _tty = test_tty(true, true);
         let body = policy_body(PROFILE_NAME);
         let fixture = Fixture::with(|| profile_for(PROFILE_NAME), &body, true);
-        render::take_rendered_for_test();
-        let status = run_with_dependencies(
-            &args(&fixture.path, "UNUSED"),
-            |_| Ok(fixture.profile.clone()),
-            || Ok(()),
-            &mut render::FailingWriter::Write,
-            async |_| panic!("unexpected question"),
-        )
-        .await;
-        assert_eq!(status, 1);
-        assert_eq!(
-            render::take_rendered_for_test()[0]["error"]["code"],
-            "profile.spending_preview_unwritable"
-        );
-        assert_eq!(fixture.contents(), body);
+        let mut arguments = args(&fixture.path, PREVIEW_VAR);
+        arguments.yes = false;
+        for fail_from in 1..=PREVIEW_WRITES {
+            let mut stderr = TestStderr::default();
+            stderr.fail_from = Some(fail_from);
+            render::take_rendered_for_test();
+            let status = run_with_dependencies(
+                &arguments,
+                |_| Ok(fixture.profile.clone()),
+                || Ok(()),
+                &mut stderr,
+                async |_| panic!("unexpected question after write {fail_from} failed"),
+            )
+            .await;
+            assert_eq!(status, 1);
+            assert_eq!(
+                render::take_rendered_for_test()[0]["error"]["code"],
+                "profile.spending_preview_unwritable"
+            );
+            assert_eq!(fixture.contents(), body);
+        }
     }
 
     #[tokio::test]
@@ -1986,6 +2028,11 @@ pub(super) mod tests {
         mut arguments: SignPolicyArgs,
     ) -> (String, Vec<String>) {
         let _tty = test_tty(true, true);
+        let _key = EnvGuard::set(PREVIEW_VAR.into(), DUMMY_SEED);
+        let _old = arguments
+            .previous_owner_secret_env
+            .clone()
+            .map(|name| EnvGuard::set(name, DUMMY_SEED));
         let _trap = SecretTrapGuard::arm();
         arguments.yes = false;
         let mut out = Vec::new();
@@ -2016,7 +2063,7 @@ pub(super) mod tests {
 
     async fn preview_of(body: &str) -> (String, Vec<String>) {
         let fixture = Fixture::with(|| profile_for(PROFILE_NAME), body, true);
-        canceled_preview(&fixture, args(&fixture.path, "UNUSED")).await
+        canceled_preview(&fixture, args(&fixture.path, PREVIEW_VAR)).await
     }
 
     #[tokio::test]
@@ -2319,7 +2366,7 @@ pub(super) mod tests {
         fixture.pin(1, fixture.digest(), other);
         let path = fixture.path.with_file_name("file\u{202e}.toml");
         std::fs::rename(&fixture.path, &path).unwrap();
-        let mut arguments = args(&path, "UNUSED");
+        let mut arguments = args(&path, PREVIEW_VAR);
         arguments.previous_owner_secret_env = Some("OLD".into());
         let (text, _) = canceled_preview(&fixture, arguments).await;
         for expected in [
@@ -2330,12 +2377,14 @@ pub(super) mod tests {
             "stellar_pay",
             "memo_binding",
             "123456",
-            r"file\u{202e}.toml",
             &format!("enrolled owner: {}", owner_key_fingerprint(&owner_public())),
             &format!("pinned owner: {}", owner_key_fingerprint(&other)),
         ] {
             assert!(text.contains(expected), "missing {expected} in {text}");
         }
+        let header = expected_header("stellar:testnet", &path);
+        assert!(text.ends_with(&format!("{header}{CANCELED_END}")));
+        assert!(header.contains(r"file\u{202e}.toml"));
         assert!(!text.contains('\u{202e}'));
         assert!(!text.contains("known only after"));
     }
@@ -3382,10 +3431,30 @@ pub(super) mod tests {
         );
     }
 
-    /// An unset seed variable, a seed variable without a valid secret key (S...), an
-    /// unreadable `--file` path and an owner-key service without the owner
-    /// prefix refuse by the flag or the field, and no refusal repeats the
-    /// refused value.
+    #[test]
+    fn owner_seed_unlock_preserves_code_and_detail_for_both_owners() {
+        let detail = "could not unlock owner key";
+        let unlock = || OwnerSeedError::Unlock(detail.into());
+        assert_eq!(unlock().message("--secret-env"), detail);
+        let signing = Signing {
+            secret_env: "CURRENT",
+            previous: Some("PREVIOUS"),
+            yes: true,
+            window_state: None,
+            additions: Vec::new(),
+            warnings: Vec::new(),
+        };
+        for error in [
+            OwnerSignError::Seed(unlock()),
+            OwnerSignError::PreviousSeed(unlock()),
+        ] {
+            let refusal = error.refusal(&signing, [0; 32], None).error.unwrap();
+            assert_eq!(refusal.code, "sign_policy.owner_seed_unlock_failed");
+            assert_eq!(refusal.message, detail);
+        }
+    }
+
+    /// Refusals identify the failing flag without repeating a rejected name or value.
     #[tokio::test]
     #[serial]
     async fn sign_policy_marker_is_not_echoed() {
@@ -3394,7 +3463,7 @@ pub(super) mod tests {
         };
 
         keyring_mock::install().expect("mock store");
-        let (_s_strkey, pk, _owner_g) = seed_material([0x12u8; 32]);
+        let (secret, pk, _owner_g) = seed_material([0x12u8; 32]);
         enroll_owner_pubkey(PROFILE_NAME, &pk);
         let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         assert!(
@@ -3408,46 +3477,88 @@ pub(super) mod tests {
         std::fs::write(&path, policy_body(PROFILE_NAME)).unwrap();
         let unset_var = format!("{CREDENTIAL_MARKER}_{}", std::process::id());
         let invalid_var = format!("{CREDENTIAL_MARKER}_INVALID_{}", std::process::id());
+        let current_var = unique_var("CURRENT");
+        let _current = EnvGuard::set(current_var.clone(), &secret);
         let _invalid = EnvGuard::set(invalid_var.clone(), CREDENTIAL_MARKER);
         let missing = dir.path().join(format!("{CREDENTIAL_MARKER}.toml"));
-        let cases = [
-            (
-                args(&path, &unset_var),
-                "sign_policy.invalid_owner_seed",
-                "--secret-env or --previous-owner-secret-env names an environment variable \
-                 that is not set",
-            ),
-            (
-                args(&path, &invalid_var),
-                "sign_policy.invalid_owner_seed",
-                "--secret-env or --previous-owner-secret-env names an environment variable \
-                 that does not hold a valid secret key (S...)",
-            ),
-            (
-                args(&missing, &unset_var),
-                "sign_policy.policy_file_unreadable",
-                "",
-            ),
-        ];
-        for (arguments, code, message) in cases {
+        let _tty = test_tty(true, true);
+        let empty_var = format!("{unset_var}_EMPTY");
+        let _empty = EnvGuard::set(empty_var.clone(), "");
+        let refusal = async |arguments: SignPolicyArgs, code: &str, before_preview: bool| {
             crate::common::render::take_rendered_for_test();
             let profile = profile_for(PROFILE_NAME);
-            let status = run_unattended(&arguments, &profile).await;
+            let mut notes = Vec::new();
+            let status = run_unattended_to(&arguments, &profile, &mut notes).await;
+            assert_eq!(
+                notes.is_empty(),
+                before_preview,
+                "unexpected preview timing"
+            );
             assert_eq!(status, 1, "{code}");
             let rendered = crate::common::render::take_rendered_for_test();
             assert_eq!(rendered.len(), 1, "{rendered:?}");
             assert_eq!(rendered[0]["error"]["code"], code, "{rendered:?}");
             let text = rendered[0]["error"]["message"].as_str().unwrap();
-            if message.is_empty() {
-                assert!(
-                    text.starts_with("could not read the policy file --file names: "),
-                    "{text}"
-                );
-            } else {
-                assert_eq!(text, message);
-            }
+            assert_no_marker_in_text(&String::from_utf8(notes).unwrap(), CREDENTIAL_MARKER);
             assert_no_marker_in_text(&rendered[0].to_string(), CREDENTIAL_MARKER);
+            text.to_owned()
+        };
+        let unreadable = refusal(
+            args(&missing, &unset_var),
+            "sign_policy.policy_file_unreadable",
+            true,
+        )
+        .await;
+        assert!(
+            unreadable.starts_with("could not read the policy file --file names: "),
+            "{unreadable}"
+        );
+
+        let invalid = "names an environment variable that does not hold a valid secret key (S...)";
+        let unset = "names an environment variable that is not set";
+        for (name, message, before_preview) in [
+            (&unset_var, unset, true),
+            (&empty_var, invalid, true),
+            (&invalid_var, invalid, false),
+        ] {
+            for &yes in if before_preview {
+                &[false, true][..]
+            } else {
+                &[true][..]
+            } {
+                let mut current = args(&path, name);
+                current.yes = yes;
+                assert_eq!(
+                    refusal(current, INVALID_OWNER_SEED, before_preview).await,
+                    format!("--secret-env {message}")
+                );
+
+                let mut previous = args(&path, &current_var);
+                previous.previous_owner_secret_env = Some(name.clone());
+                previous.yes = yes;
+                assert_eq!(
+                    refusal(previous, INVALID_OWNER_SEED, before_preview).await,
+                    format!("--previous-owner-secret-env {message}")
+                );
+            }
         }
+
+        let previous_var = format!("{unset_var}_PREVIOUS");
+        let mut both = args(&path, &unset_var);
+        both.previous_owner_secret_env = Some(previous_var.clone());
+        assert_eq!(
+            refusal(both, INVALID_OWNER_SEED, true).await,
+            format!("--secret-env {unset}")
+        );
+
+        let previous = EnvGuard::set(previous_var.clone(), &secret);
+        ON_SEED_READ.set(Some(Box::new(move || drop(previous))));
+        let mut vanished = args(&path, &current_var);
+        vanished.previous_owner_secret_env = Some(previous_var);
+        assert_eq!(
+            refusal(vanished, INVALID_OWNER_SEED, false).await,
+            format!("--previous-owner-secret-env {unset}")
+        );
     }
 
     /// The acceptance law: real sign-policy → the REAL v1 loader accepts the
@@ -4515,7 +4626,8 @@ pub(super) mod tests {
         assert!(warning.contains("v2"));
         let text = String::from_utf8(stderr).unwrap();
         assert_eq!(text.matches(warning).count(), 1);
-        assert!(text.ends_with(&format!("{warning}\n{CONFIRM_PROMPT}")));
+        let header = expected_header("stellar:mainnet", &path);
+        assert!(text.ends_with(&format!("{warning}\n{header}{CONFIRM_PROMPT}")));
         assert!(output[0]["data"].get("sequence").is_none());
     }
     /// A pin that cannot be read refuses with its state code and the rendered
@@ -4569,7 +4681,12 @@ pub(super) mod tests {
     #[serial]
     async fn protected_rotation_names_only_remaining_steps() {
         let name = "operator";
-        for already_enrolled in [false, true] {
+        for (already_enrolled, explicit_file, separate) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let fixture = Fixture::with(
                 || protected_testnet_profile(name),
                 &protected_testnet_unbound_body(Some("stellar:testnet")),
@@ -4586,26 +4703,46 @@ pub(super) mod tests {
             let _new = EnvGuard::set(new.clone(), &new_key);
             let mut arguments = args(&fixture.path, &new);
             arguments.profile = Some(name.into());
-            arguments.file = None;
+            if separate {
+                let copy = fixture.path.with_file_name("review-copy.toml");
+                std::fs::copy(&fixture.path, &copy).unwrap();
+                arguments.file = Some(copy);
+            } else if !explicit_file {
+                arguments.file = None;
+            }
             arguments.previous_owner_secret_env = Some(old);
             render::take_rendered_for_test();
-            let status = run_unattended(&arguments, &fixture.profile).await;
+            let mut stderr = Vec::new();
+            let status = run_unattended_to(&arguments, &fixture.profile, &mut stderr).await;
             let output = render::take_rendered_for_test().remove(0);
             assert_eq!(status, 0, "{output}");
             let steps = output["data"]["next_steps"].as_array().unwrap();
-            let bind = usize::from(!already_enrolled);
-            assert_eq!(steps.len(), bind + 2);
+            let mut expected = Vec::new();
             if !already_enrolled {
-                assert!(steps[0].as_str().unwrap().contains(" --force`"));
+                expected.push(format!(
+                    "Run `{} --force` to enroll the new owner.",
+                    enroll_owner_key_command_with_env(name, &new)
+                ));
             }
-            assert_eq!(
-                steps[bind],
-                format!(
+            if !separate {
+                expected.push(format!(
                     "Run `{}` to bind the signer to the new owner.",
                     bind_signer_command_with_env(name, &new)
-                )
-            );
-            assert_eq!(steps[bind + 1], RESTART);
+                ));
+            }
+            if already_enrolled {
+                expected.push(APPROVALS_ENDED.to_owned());
+            }
+            if !separate {
+                expected.push(RESTART.to_owned());
+            }
+            assert_eq!(steps, &expected);
+            let stderr = String::from_utf8(stderr).unwrap();
+            let notes: Vec<_> = stderr
+                .lines()
+                .filter_map(|line| line.strip_prefix("Next: "))
+                .collect();
+            assert_eq!(notes, expected);
         }
     }
 

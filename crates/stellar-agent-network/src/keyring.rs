@@ -426,9 +426,48 @@ fn platform_store_init_failure(label: &str) -> WalletError {
     })
 }
 
-#[cfg(any(test, not(feature = "test-helpers"), feature = "live-platform-keyring"))]
+#[cfg(any(
+    not(any(test, feature = "test-helpers")),
+    feature = "live-platform-keyring"
+))]
 fn install_platform_store(
     store: keyring_core::Result<Arc<keyring_core::CredentialStore>>,
+) -> Result<(), WalletError> {
+    // libdbus uses the explicit address or looks for the bus in the runtime directory.
+    const DBUS_SESSION_BUS_ADDRESS: &str = "DBUS_SESSION_BUS_ADDRESS";
+    const XDG_RUNTIME_DIR: &str = "XDG_RUNTIME_DIR";
+
+    let (bus_address, runtime_dir) = if cfg!(target_os = "linux") && store.is_err() {
+        (
+            std::env::var_os(DBUS_SESSION_BUS_ADDRESS),
+            std::env::var_os(XDG_RUNTIME_DIR),
+        )
+    } else {
+        (None, None)
+    };
+    install_platform_store_inner(store, bus_address.as_deref(), runtime_dir.as_deref())
+}
+
+#[cfg(any(test, not(feature = "test-helpers"), feature = "live-platform-keyring"))]
+fn linux_session_bus_hint(
+    bus_address: Option<&std::ffi::OsStr>,
+    runtime_dir: Option<&std::ffi::OsStr>,
+) -> String {
+    if bus_address.unwrap_or_default().is_empty() && runtime_dir.unwrap_or_default().is_empty() {
+        format!(
+            ". This process knows no session bus. {}",
+            keyring_errors::LINUX_SESSION_BUS_HINT
+        )
+    } else {
+        ". Check that a keyring service runs in this session".to_owned()
+    }
+}
+
+#[cfg(any(test, not(feature = "test-helpers"), feature = "live-platform-keyring"))]
+fn install_platform_store_inner(
+    store: keyring_core::Result<Arc<keyring_core::CredentialStore>>,
+    bus_address: Option<&std::ffi::OsStr>,
+    runtime_dir: Option<&std::ffi::OsStr>,
 ) -> Result<(), WalletError> {
     let store = store.map_err(|error| {
         let label = if cfg!(target_os = "macos") {
@@ -453,11 +492,10 @@ fn install_platform_store(
             }
             _ => "credential store operation failed",
         };
-        // A Linux session can lack a keyring service, and then a second run fails again.
         let hint = if cfg!(target_os = "linux") {
-            ". Check that a keyring service runs in this session"
+            linux_session_bus_hint(bus_address, runtime_dir)
         } else {
-            ""
+            String::new()
         };
         platform_store_init_failure(&format!("{label}: {cause}{hint}"))
     })?;
@@ -2234,9 +2272,36 @@ mod tests {
         );
     }
 
+    // Both tests check the full Linux guidance independently of the production strings.
+    const MISSING_BUS_HINT: &str = ". This process knows no session bus. On Linux, check that the \
+        agent program passes DBUS_SESSION_BUS_ADDRESS from your desktop session on to the wallet";
+    const SERVICE_HINT: &str = ". Check that a keyring service runs in this session";
+
+    #[test]
+    fn linux_session_bus_hint_treats_empty_values_as_missing() {
+        let empty = Some(std::ffi::OsStr::new(""));
+        let value = stellar_agent_test_support::env_guard::non_unicode_value();
+        let set = Some(value.as_os_str());
+        for (bus_address, runtime_dir, expected) in [
+            (None, None, MISSING_BUS_HINT),
+            (empty, empty, MISSING_BUS_HINT),
+            (empty, None, MISSING_BUS_HINT),
+            (None, empty, MISSING_BUS_HINT),
+            (set, None, SERVICE_HINT),
+            (None, set, SERVICE_HINT),
+            (empty, set, SERVICE_HINT),
+            (set, empty, SERVICE_HINT),
+        ] {
+            assert_eq!(linux_session_bus_hint(bus_address, runtime_dir), expected);
+        }
+    }
+
     #[test]
     #[serial_test::serial]
     fn platform_store_initialization_failure_is_platform_error() {
+        // A leaked environment value or store error would expose this marker.
+        const SENTINEL: &str = "secret-sentinel";
+
         let _restore = keyring_mock::DefaultStoreGuard::cleared();
         #[cfg(not(feature = "live-platform-keyring"))]
         let requests = NATIVE_STORE_REQUESTS.load(std::sync::atomic::Ordering::SeqCst);
@@ -2249,40 +2314,53 @@ mod tests {
         } else {
             "keyring operation failed: unsupported-platform credential store initialization failed"
         };
-        let hint = if cfg!(target_os = "linux") {
-            ". Check that a keyring service runs in this session"
-        } else {
-            ""
-        };
-        for (error, cause) in [
+        let set = Some(std::ffi::OsStr::new(SENTINEL));
+        for (error, cause, bus_address, runtime_dir, linux_hint) in [
             (
-                keyring_core::Error::BadStoreFormat("secret-sentinel".to_owned()),
+                keyring_core::Error::BadStoreFormat(SENTINEL.to_owned()),
                 "credential store is not readable",
+                set,
+                None,
+                SERVICE_HINT,
             ),
             (
                 keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::from_raw_os_error(
                     13,
                 ))),
                 "credential store access denied (OS error 13)",
+                None,
+                set,
+                SERVICE_HINT,
             ),
-            #[cfg(target_os = "linux")]
             (
                 keyring_core::Error::PlatformFailure(Box::new(std::io::Error::other(
                     "service unavailable",
                 ))),
                 "credential store operation failed",
+                None,
+                None,
+                MISSING_BUS_HINT,
             ),
             (
                 keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::other(
                     keyring_mock::WINDOWS_NO_LOGON_SESSION_TEXT,
                 ))),
                 "credential store requires an interactive logon session",
+                set,
+                set,
+                SERVICE_HINT,
             ),
         ] {
-            let error = install_platform_store(Err(error)).unwrap_err();
+            let hint = if cfg!(target_os = "linux") {
+                linux_hint
+            } else {
+                ""
+            };
+            let error =
+                install_platform_store_inner(Err(error), bus_address, runtime_dir).unwrap_err();
             assert_eq!(error.code(), "auth.keyring_platform_error");
             assert_eq!(error.message(), format!("{expected}: {cause}{hint}"));
-            assert!(!format!("{error:?}").contains("secret-sentinel"));
+            assert!(!format!("{error:?}").contains(SENTINEL));
         }
         #[cfg(not(feature = "live-platform-keyring"))]
         assert_eq!(

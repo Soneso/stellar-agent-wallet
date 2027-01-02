@@ -1496,7 +1496,7 @@ async fn mpp_prepare_frees_the_approval_store_before_it_reads_the_nonce_key() {
 }
 
 // A wrong nonce and an expired one must not reveal which check failed.
-const EXPIRED_NONCE_MESSAGE: &str = "the nonce has expired or does not fit this commit. Ask stellar_mpp_authorization_status with authorization_id first. Prepare the same challenge again for a new nonce only in status prepared, approval_pending or ready";
+const EXPIRED_NONCE_MESSAGE: &str = "the nonce has expired, does not fit this commit, or was prepared before this server started. Ask stellar_mpp_authorization_status with authorization_id first. Prepare the same challenge again for a new nonce only in status prepared, approval_pending or ready";
 
 /// The wire code and message of a refused commit.
 async fn commit_refusal(server: &WalletServer, data: &serde_json::Value) -> (String, String) {

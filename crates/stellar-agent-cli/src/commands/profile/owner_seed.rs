@@ -5,13 +5,26 @@ use stellar_agent_core::wallet::MlockRequired;
 use zeroize::Zeroizing;
 
 /// Why the owner's secret key could not be used. No variant holds a part of the
-/// value. A caller that takes the name of a variable from a flag must not repeat
-/// that text, because an operator can put the secret key there by mistake.
+/// value.
 #[derive(Debug)]
 pub(super) enum OwnerSeedError {
     NotSet,
     Invalid,
     Unlock(String),
+}
+
+impl OwnerSeedError {
+    /// Name only the flag, never the variable. An operator can put the
+    /// secret key in place of the variable name by mistake.
+    pub(super) fn message(self, flag: &str) -> String {
+        match self {
+            Self::NotSet => format!("{flag} names an environment variable that is not set"),
+            Self::Invalid => format!(
+                "{flag} names an environment variable that does not hold a valid secret key (S...)"
+            ),
+            Self::Unlock(detail) => detail,
+        }
+    }
 }
 
 impl From<SeedError> for OwnerSeedError {
@@ -27,6 +40,14 @@ fn seed_from_env(var_name: &str) -> Result<Zeroizing<String>, OwnerSeedError> {
     std::env::var(var_name)
         .map(Zeroizing::new)
         .map_err(|_| OwnerSeedError::NotSet)
+}
+
+/// Discard each probe before asking for consent. Only signing decodes the key.
+pub(super) fn check_owner_seed_presence(var_name: &str) -> Result<(), OwnerSeedError> {
+    if seed_from_env(var_name)?.is_empty() {
+        return Err(OwnerSeedError::Invalid);
+    }
+    Ok(())
 }
 
 /// Runs `operation` with the owner key from the environment variable

@@ -60,7 +60,7 @@ use stellar_agent_network::policy_state::{
     ApprovalState, ApprovalStatus, ApprovalView, ConsentRow, PersistedWindowStore,
 };
 
-use super::common::approval_store_path;
+use super::common::{ExecutionExpiry, approval_store_path};
 use crate::common::consent::{OperatorRowOutcome, WriterHold, acquire_operator_row_sink};
 use crate::common::help;
 use crate::common::intent_summary::stroop_amount;
@@ -93,6 +93,9 @@ struct ApproveRunData {
     /// The local user that the attestation binds; see [`process_uid_for_attestation`].
     process_uid: String,
     expires_at_unix_ms: u64,
+    expires_at_utc: String,
+    #[serde(flatten)]
+    execution: Option<ExecutionExpiry>,
     /// Present only for a rule proposal. The owner hands it to the agent for
     /// `stellar_rule_create_commit`. Every other commit reads the approval from the store.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,6 +114,7 @@ impl ApproveRunData {
         approval_nonce: String,
         process_uid: String,
         expires_at_unix_ms: u64,
+        execution: Option<ExecutionExpiry>,
         approval_attestation: Option<String>,
         audit: OperatorRowOutcome,
         presence: Option<PresenceData>,
@@ -120,6 +124,8 @@ impl ApproveRunData {
             attested: true,
             process_uid,
             expires_at_unix_ms,
+            expires_at_utc: unix_ms_to_rfc3339(expires_at_unix_ms),
+            execution,
             approval_attestation,
             audit,
             audit_code: audit.code(),
@@ -151,6 +157,24 @@ fn missing_id_refusal() -> WalletError {
         component: "approve",
         reason: "--id <APPROVAL_ID> is required for `stellar-agent approve`".to_owned(),
     })
+}
+
+fn consent_error_envelope(error: &WalletError) -> Envelope<()> {
+    use stellar_agent_core::error::{
+        AuthError, ENROLLED_SIGNER_MISMATCH_CODE, ENROLLED_SIGNER_MISMATCH_MESSAGE,
+    };
+
+    if matches!(
+        error,
+        WalletError::Auth(AuthError::EnrolledSignerMismatch { .. })
+    ) {
+        Envelope::err_raw(
+            ENROLLED_SIGNER_MISMATCH_CODE,
+            ENROLLED_SIGNER_MISMATCH_MESSAGE,
+        )
+    } else {
+        Envelope::err(error)
+    }
 }
 
 pub(crate) async fn run(args: RunArgs) -> i32 {
@@ -227,7 +251,7 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
     store = match recover_durable_consent(store, &store_path, &context, &profile, &nonce) {
         Ok(store) => store,
         Err(error) => {
-            render::render_json(&Envelope::<()>::err(&error));
+            render::render_json(&consent_error_envelope(&error));
             return 1;
         }
     };
@@ -268,6 +292,7 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
                         nonce,
                         our_uid,
                         entry.expires_at_unix_ms,
+                        approved.execution,
                         approved.attestation,
                         approved.audit,
                         Some(approved.presence),
@@ -277,7 +302,7 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
                 0
             }
             Err(e) => {
-                render::render_json(&Envelope::<()>::err(&e));
+                render::render_json(&consent_error_envelope(&e));
                 1
             }
         };
@@ -343,6 +368,7 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
         nonce,
         our_uid,
         entry.expires_at_unix_ms,
+        None,
         approval_attestation,
         audit,
         None,
@@ -351,6 +377,7 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
 }
 
 struct PresenceApproved {
+    execution: Option<ExecutionExpiry>,
     attestation: Option<String>,
     audit: OperatorRowOutcome,
     presence: PresenceData,
@@ -506,10 +533,14 @@ async fn approve_with_presence(
         drop(admission);
         completion
     };
-    if let Some(completion) = completion {
-        commit_consent(&window, profile, &completion)?;
-    }
+    let execution = if let Some(completion) = completion {
+        let committed = commit_consent(&window, profile, &completion)?;
+        committed.record.execution_end().map(ExecutionExpiry::new)
+    } else {
+        None
+    };
     Ok(PresenceApproved {
+        execution,
         attestation,
         audit,
         presence: data,
@@ -1690,6 +1721,7 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
+        #[serial(clock)]
         #[serial]
         async fn approve_run_records_durable_consent() {
             for kind in 0..4 {
@@ -1737,6 +1769,9 @@ pub(crate) mod tests {
                     .unwrap(),
                 };
                 let before = park(&fixture, &entry);
+                let late = (before.kind == ApprovedKind::X402Payment).then(|| {
+                    stellar_agent_core::approval::protected_fixtures::late_consent_clock(&entry)
+                });
                 let _driver = driver::install(driver::fixture_credential());
                 let (code, output) = invoke(fixture.name(), &entry.approval_nonce, false).await;
                 assert_eq!(code, 0, "{output}");
@@ -1751,6 +1786,18 @@ pub(crate) mod tests {
                 assert_eq!(
                     consent.execution_expires_at_ms,
                     consent.consent_at_ms + before.rule_ttl_ms.min(900_000)
+                );
+                if let Some((at, _)) = late {
+                    assert_eq!(consent.consent_at_ms, at);
+                    assert!(consent.execution_expires_at_ms > before.waiting_expires_at_ms);
+                }
+                let end = before
+                    .waiting_expires_at_ms
+                    .min(consent.execution_expires_at_ms);
+                assert_eq!(output["data"]["execution_expires_at_ms"], end);
+                assert_eq!(
+                    output["data"]["execution_expires_at_utc"],
+                    stellar_agent_core::timefmt::unix_ms_to_rfc3339(end)
                 );
                 let payload = consent.payload.unwrap();
                 assert_eq!(payload.receipt, receipt);
@@ -4453,6 +4500,7 @@ pub(crate) mod tests {
                 "n".to_owned(),
                 "501".to_owned(),
                 1,
+                None,
                 Some("blob".to_owned()),
                 outcome,
                 Some(PresenceData {
@@ -4478,8 +4526,15 @@ pub(crate) mod tests {
                     "request_id": "req",
                 })
             );
-            let data =
-                ApproveRunData::attested("n".to_owned(), "501".to_owned(), 1, None, outcome, None);
+            let data = ApproveRunData::attested(
+                "n".to_owned(),
+                "501".to_owned(),
+                1,
+                None,
+                None,
+                outcome,
+                None,
+            );
             let value = serde_json::to_value(&data).unwrap();
             assert_eq!(value["audit"], wire);
             let suffix = if outcome == OperatorRowOutcome::Queued {
@@ -4490,7 +4545,7 @@ pub(crate) mod tests {
             assert_eq!(
                 serde_json::to_string(&data).unwrap(),
                 format!(
-                    "{{\"approval_nonce\":\"n\",\"attested\":true,\"process_uid\":\"501\",\"expires_at_unix_ms\":1,\"audit\":\"{wire}\"{suffix}}}"
+                    "{{\"approval_nonce\":\"n\",\"attested\":true,\"process_uid\":\"501\",\"expires_at_unix_ms\":1,\"expires_at_utc\":\"1970-01-01T00:00:00Z\",\"audit\":\"{wire}\"{suffix}}}"
                 )
             );
             assert!(
@@ -5658,11 +5713,10 @@ pub(crate) mod tests {
         } else {
             Profile::builder_testnet_named("operator", "s", "a", "n", "b").build()
         };
-        let previous = crate::common::tty::tests::TEST_TTY.replace(Some(terminal));
+        let _tty = crate::common::tty::tests::test_tty(terminal.0, terminal.1);
         let checks = crate::common::tty::tests::TEST_TTY_CHECKS.get();
         let outcome = protected_approve_rule(&profile, yes);
         assert_eq!(crate::common::tty::tests::TEST_TTY_CHECKS.get(), checks);
-        crate::common::tty::tests::TEST_TTY.set(previous);
         outcome.map_err(|envelope| {
             let error = envelope.error.unwrap();
             assert_eq!(error.message, YES_REFUSED_ON_MAINNET);
@@ -5703,7 +5757,7 @@ pub(crate) mod tests {
             )
             .build();
         for terminal in [(true, true), (false, false)] {
-            let previous = crate::common::tty::tests::TEST_TTY.replace(Some(terminal));
+            let _tty = crate::common::tty::tests::test_tty(terminal.0, terminal.1);
             let checks = crate::common::tty::tests::TEST_TTY_CHECKS.get();
             let envelope = protected_approve_rule(&profile, true).unwrap_err();
             let error = envelope.error.unwrap();
@@ -5714,7 +5768,6 @@ pub(crate) mod tests {
             );
             assert_eq!(crate::common::tty::tests::TEST_TTY_CHECKS.get(), checks);
             assert!(protected_approve_rule(&profile, false).is_ok());
-            crate::common::tty::tests::TEST_TTY.set(previous);
         }
     }
 

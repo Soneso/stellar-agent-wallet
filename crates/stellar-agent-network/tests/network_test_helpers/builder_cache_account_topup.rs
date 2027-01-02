@@ -483,12 +483,7 @@ async fn fetch_data_entry_wrong_entry_type_returns_xdr_codec_failed() {
 /// `WalletError` in the `Network` error category.
 #[tokio::test]
 async fn fetch_data_entry_rpc_unreachable_maps_to_network_error() {
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        listener.local_addr().expect("local_addr").port()
-    };
-    let url = format!("http://127.0.0.1:{port}");
-    let client = StellarRpcClient::new(&url).expect("URL parses");
+    let client = StellarRpcClient::new("http://127.0.0.1:1").expect("URL parses");
 
     let err = fetch_data_entry(&client, FUNDED_ADDRESS, "config.key")
         .await

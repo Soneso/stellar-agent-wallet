@@ -1,0 +1,2 @@
+- `tx status` and `stellar_transaction_status` now report `rejected` after the owner said no. Before, the approval stayed `pending` there.
+- `profile sign-policy` and `profile enable-protections` say at once when the variable with your owner key is missing or empty, before they show the rules, and name only the flag that failed.

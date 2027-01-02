@@ -21,6 +21,9 @@ var stellarAgentApproval = (function () {
   var MIDDOT = "\u00B7";
   var CHEVRON = "\u203A";
   var POLL_INTERVAL_MS = 2000;
+  // Match AGENT_REFERENCE_LABEL in templates.rs. Keep agent text apart from payment facts.
+  var AGENT_REFERENCE_LABEL = "Reference from the agent";
+  var AGENT_REFERENCE_CLASS = "ap-meta agent-reference";
   var SETTLED_HEADING = "Settled or expired";
   var SESSION_ENDED = "This session has ended. Open the approvals again.";
 
@@ -383,6 +386,12 @@ var stellarAgentApproval = (function () {
       baseRow.className = "ap-meta muxed";
       baseRow.textContent = "base account " + base;
       main.appendChild(baseRow);
+    }
+    if (view.agent_reference) {
+      var reference = document.createElement("div");
+      reference.className = AGENT_REFERENCE_CLASS;
+      reference.textContent = AGENT_REFERENCE_LABEL + ': "' + view.agent_reference.replaceAll('"', '\\"') + '"';
+      main.appendChild(reference);
     }
     row.appendChild(main);
 

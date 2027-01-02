@@ -1078,17 +1078,14 @@ impl WalletServer {
                 ),
             )?,
         };
-        let approval = serde_json::json!({
-            "approval_nonce": entry.approval_nonce,
-            "profile": &profile_name,
-            "chain_id": self.context.chain_id.caip2_str(),
-            "expires_at_unix_ms": entry.expires_at_unix_ms,
-            "reason": entry.reason,
-            "instructions": crate::tools::common::approval_instructions(
-                &entry.approval_nonce,
-                &profile_name,
-            ),
-        });
+        let mut approval = crate::tools::common::approval_fields(
+            &entry,
+            &profile_name,
+            self.context.chain_id.caip2_str(),
+        );
+        approval["instructions"] =
+            crate::tools::common::approval_instructions(&entry.approval_nonce, &profile_name)
+                .into();
         Ok(success(serde_json::json!({ "approval": approval })))
     }
 
@@ -1128,9 +1125,8 @@ impl WalletServer {
         )
         .map_err(|error| unavailable(error.to_string()))?;
         let path = self
-            .resolve_approval_dir()
-            .map_err(|error| unavailable(error.to_string()))?
-            .join(format!("{}.toml", self.profile_name_for_approval()));
+            .approval_store_path(&self.profile_name_for_approval())
+            .map_err(|error| unavailable(error.to_string()))?;
         let mut spent = self
             .lock_approval_spent(nonce)
             .map_err(|err| err.into_result(crate::tools::common::approval_consumed_error))?;

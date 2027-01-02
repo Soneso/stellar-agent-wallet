@@ -1,0 +1,1 @@
+- On a terminal, draft edits with `profile policy add-counterparty` and `profile policy set-limit`, and signatures with `profile enable-protections`, omit `spending_summary` from the answer because the preview shows the rules. Redirecting stdout or stderr keeps the field.

@@ -1,0 +1,2 @@
+- On Linux, an error about a missing keyring says that the agent program must pass on `DBUS_SESSION_BUS_ADDRESS`.
+- The server no longer recommends the headless key store for a protected profile, which refuses it.

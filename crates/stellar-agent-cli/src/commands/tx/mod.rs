@@ -29,9 +29,10 @@ enum TxSubcommand {
     /// has none yet, it shows the state that it stored. The wallet can update its own record with
     /// what it finds; it never sends the transaction again.
     ///
-    /// `operation.approval.state` stays `pending` after the owner approved or rejected;
-    /// `stellar-agent approve status` says which. The owner said no when that command reports
-    /// `rejected` or when `operation.approval.state` is `revoked`. When
+    /// `operation.approval.state` stays `pending` after the owner approved.
+    /// `stellar-agent approve status` says whether they did. If the state is `rejected` or
+    /// `revoked`, the owner said no. Stop and ask what they want instead.
+    /// Another request needs another `--business-id`. When
     /// `operation.approval.state` is `invalidated`, nothing was sent, and the action needs
     /// another `--business-id` to be prepared again.
     ///

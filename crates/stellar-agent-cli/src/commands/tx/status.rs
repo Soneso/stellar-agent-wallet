@@ -165,7 +165,12 @@ pub(crate) async fn run(args: &StatusArgs) -> i32 {
         }
         None => StatusData::default(),
     };
-    match submission_flow::operation_projection(&profile, &window, &target) {
+    let inbox = crate::commands::approve::approval_store_path(&resolved.name)
+        .inspect_err(|error| {
+            tracing::debug!(code = error.code(), "could not locate the approval inbox");
+        })
+        .ok();
+    match submission_flow::operation_projection(&profile, &window, &target, inbox.as_deref()) {
         Ok(operation) => print_success(
             &mut std::io::stdout(),
             StatusData {
@@ -1530,7 +1535,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// On mainnet the selectors resolve before recovery. A business id
+    /// On mainnet both surfaces report a live rejection by business id before
+    /// a hash exists. The selectors resolve before recovery. A business id
     /// alone, both selectors, and the hash alone report the same stored
     /// operation on both surfaces; the managed attempt's chain status comes
     /// from cached recovery evidence with no request. A mismatched hash and
@@ -1540,6 +1546,16 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
     async fn status_selector_matrix_mainnet() {
+        {
+            let (fixture, args) =
+                crate::common::protected_authority_tests::rejected_cli_payment().await;
+            let ((code, cli), (failed, mcp)) =
+                both_surfaces(&fixture, None, args["business_id"].as_str()).await;
+            assert_eq!((code, failed), (0, false), "{cli} {mcp}");
+            for view in [&cli["data"], &mcp["data"]] {
+                assert_eq!(view["operation"]["approval"]["state"], "rejected", "{view}");
+            }
+        }
         use crate::commands::pay::tests::protected_full as pay;
         use crate::common::protected_write_fixture::{
             AGENT_SEED, DESTINATION, ISSUER, Spec, pay_rule,

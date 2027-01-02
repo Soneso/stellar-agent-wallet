@@ -24,6 +24,20 @@ use stellar_xdr::{
 
 use super::store::PendingApproval;
 
+/// Checks both representations of a preparation or opt-in deadline.
+///
+/// # Panics
+///
+/// Panics if either field is absent or disagrees with the expected deadline.
+#[track_caller]
+pub fn assert_approval_expiry(approval: &serde_json::Value, expected_ms: u64) {
+    assert_eq!(approval["expires_at_unix_ms"], expected_ms);
+    assert_eq!(
+        approval["expires_at_utc"],
+        crate::timefmt::unix_ms_to_rfc3339(expected_ms)
+    );
+}
+
 /// A fresh approval nonce, which a toolset grant of a test takes as its ID.
 #[must_use]
 pub fn approval_nonce() -> String {
@@ -136,14 +150,17 @@ pub const SHOWN_KIND_NAMES: [(&str, &str); 12] = [
     ("<b>\u{202e}\u{1b}[2K", "<b>\u{202e}\u{1b}[2K"),
 ];
 
-/// Simulates a durable read after the server releases the inbox lock.
+/// A valid business ID that would close an unescaped JSON data island.
+pub const INBOX_REFERENCE: &str = "</script><b>approved</b>&";
+
+/// Marks revocations and agent references after the server releases the inbox lock.
 ///
 /// # Errors
 /// Returns the unavailable-policy error when the fixture has no revocation data.
 ///
 /// # Panics
 /// Panics if the supplied inbox is still locked or cannot be opened.
-pub fn mark_revoked(
+pub fn mark_inbox_views(
     views: &mut [super::PendingApprovalView],
     inbox: Option<&std::path::Path>,
     revoked: Option<&std::collections::BTreeSet<String>>,
@@ -154,7 +171,10 @@ pub fn mark_revoked(
     }
     let revoked = revoked.ok_or(crate::ApprovalFailure::PresencePolicyUnavailable)?;
     for view in views {
-        view.revoked = !view.is_tombstone() && revoked.contains(&view.approval_nonce);
+        if !view.is_tombstone() {
+            view.revoked = revoked.contains(&view.approval_nonce);
+            view.agent_reference = Some(INBOX_REFERENCE.to_owned());
+        }
     }
     Ok(())
 }

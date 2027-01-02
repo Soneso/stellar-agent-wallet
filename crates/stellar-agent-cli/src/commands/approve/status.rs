@@ -1,6 +1,6 @@
 //! `approve status`: shows one approval and changes nothing.
 
-use clap::Args;
+use clap::{ArgGroup, Args};
 use stellar_agent_core::{
     envelope::Envelope,
     error::{WalletError, WalletStateError},
@@ -19,11 +19,24 @@ use crate::common::{
 };
 
 #[derive(Debug, Args)]
+#[command(group(ArgGroup::new("approval").args(["approval_id", "id"]).required(true)))]
 pub(super) struct StatusArgs {
     #[arg(value_name = "APPROVAL_ID", allow_hyphen_values = true, help = help::APPROVAL_ID)]
-    pub(super) approval_id: String,
+    pub(super) approval_id: Option<String>,
+    #[arg(long, value_name = "APPROVAL_ID", allow_hyphen_values = true, help = help::APPROVAL_ID)]
+    pub(super) id: Option<String>,
     #[arg(long, value_name = "NAME", help = help::PROFILE)]
     pub(super) profile: Option<String>,
+}
+
+impl StatusArgs {
+    fn approval_id(&self) -> &str {
+        // The required group supplies exactly one ID.
+        self.approval_id
+            .as_deref()
+            .or(self.id.as_deref())
+            .unwrap_or_default()
+    }
 }
 
 pub(super) async fn run(args: StatusArgs) -> i32 {
@@ -40,7 +53,7 @@ pub(super) async fn run(args: StatusArgs) -> i32 {
             stellar_agent_core::timefmt::now_unix_ms()
                 .map_err(|error| WalletError::WalletState(WalletStateError::clock_error(&error)))
         })
-        .and_then(|now| inspect(&resolved.name, &profile, &args.approval_id, now));
+        .and_then(|now| inspect(&resolved.name, &profile, args.approval_id(), now));
     match result {
         Ok(view) => {
             render_json(&Envelope::ok(view));

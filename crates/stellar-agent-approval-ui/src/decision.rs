@@ -341,7 +341,7 @@ pub struct VerifiedConsent {
 /// take the window lock. The window lock is the policy-state lock: a request
 /// takes it before the pending store, and may already hold it.
 pub trait ConsentRecording: Send + Sync {
-    /// Mark revocations and proven invalidations on inbox rows for display.
+    /// Mark inbox rows with revocations, proven invalidations, and agent references.
     /// Recorders without durable state have none.
     ///
     /// # Errors

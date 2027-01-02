@@ -24,8 +24,9 @@
 //! older copy together with the audit log, and nothing would detect it.
 
 use super::policy_authoring::{
-    Failure, POLICY_VERSION_REQUIRED, RESTART, Recheck, Start, acquire, changed, is_v2,
-    missing_pin_lock_detail, raw_refusal, read_pin_checked, rotation_failure, write_notes,
+    Failure, POLICY_VERSION_REQUIRED, Recheck, Start, acquire, changed, is_v2,
+    missing_pin_lock_detail, publication_steps, raw_refusal, read_pin_checked, rotation_failure,
+    write_notes,
 };
 use super::sign_policy::{
     SignedRules, Signing, atomic_write_string, confirm_and_sign, prepare_policy, publish,
@@ -34,7 +35,7 @@ use crate::common::{
     help,
     profile_access::load_profile_reconciled,
     render,
-    spending_preview::{SpendingPreview, with_shown_preview},
+    spending_preview::{SpendingPreview, summary_after_preview, with_shown_preview},
     tty::read_line_from_terminal,
 };
 use clap::Args;
@@ -796,13 +797,11 @@ pub(super) async fn execute(
         &entry,
         &nonce,
     )?;
-    let mut next = vec![
-        format!(
-            "stellar-agent profile enable-protections --profile {} --check",
-            shell_word(name)
-        ),
-        RESTART.to_owned(),
-    ];
+    let mut next = vec![format!(
+        "stellar-agent profile enable-protections --profile {} --check",
+        shell_word(name)
+    )];
+    next.extend(publication_steps(exists, true));
     if profile.chain_id.is_mainnet() && !stellar_agent_core::build_info::MAINNET_WRITE {
         next.push("Mainnet writes require a build with mainnet-write enabled.".into());
     }
@@ -821,9 +820,11 @@ pub(super) async fn execute(
         "rotated": exists,
         "cross_check_thresholds_added": thresholds_added,
         "next": next,
-        "spending_summary": spending_summary,
         "window_state": window_state,
     });
+    if let Some(summary) = summary_after_preview(spending_summary) {
+        data["spending_summary"] = serde_json::json!(summary);
+    }
     if !signed.warnings.is_empty() {
         data["warnings"] = signed.warnings.into();
     }
@@ -1393,7 +1394,7 @@ pub(super) mod tests {
         clippy::panic,
         reason = "test fixtures fail loudly"
     )]
-    use super::super::policy_authoring::pin_read_failure;
+    use super::super::policy_authoring::{APPROVALS_ENDED, RESTART, pin_read_failure};
     use super::*;
     use futures::executor::block_on;
     use stellar_agent_test_support::env_guard::ScopedEnvVar;
@@ -1713,6 +1714,9 @@ pub(super) mod tests {
                 shown: RefCell::new(None),
             }
         }
+        fn written_document(&self) -> toml_edit::DocumentMut {
+            parse_policy_body(&std::fs::read_to_string(self.path()).unwrap()).unwrap()
+        }
         fn path(&self) -> std::path::PathBuf {
             self.dir.path().join("policy.toml")
         }
@@ -2017,6 +2021,7 @@ pub(super) mod tests {
     #[test]
     #[serial]
     fn ceremony_pins_the_signed_draft_before_enablement() {
+        let _tty = crate::common::tty::tests::test_tty(false, false);
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let mut fixture = Fixture::new();
@@ -2050,23 +2055,29 @@ pub(super) mod tests {
         );
         assert_pin_names(&fixture, &output);
         assert_eq!(output["spending_summary"]["authority_status"], "verified");
-        let mut next = vec![
-            "stellar-agent profile enable-protections --profile operator --check",
-            RESTART,
-        ];
-        if !cfg!(feature = "mainnet-write") {
-            next.push("Mainnet writes require a build with mainnet-write enabled.");
-        }
-        assert_eq!(output["next"], serde_json::json!(next));
+        assert_next(&output, false);
         let stderr = String::from_utf8(fixture.preview.borrow().clone()).unwrap();
         let nonce = get(&fixture.nonce_ref()).unwrap();
         assert!(!output.to_string().contains(&nonce));
         assert!(!stderr.contains(&nonce));
-        for step in next {
-            assert!(stderr.contains(step));
+        for step in output["next"].as_array().unwrap() {
+            assert!(stderr.contains(step.as_str().unwrap()));
         }
         assert_eq!(check_native_body(&mut fixture).unwrap()["valid"], true);
     }
+
+    fn assert_next(output: &serde_json::Value, rotated: bool) {
+        let mut next = vec!["stellar-agent profile enable-protections --profile operator --check"];
+        if rotated {
+            next.push(APPROVALS_ENDED);
+        }
+        next.push(RESTART);
+        if !cfg!(feature = "mainnet-write") {
+            next.push("Mainnet writes require a build with mainnet-write enabled.");
+        }
+        assert_eq!(output["next"], serde_json::json!(next));
+    }
+
     #[test]
     #[serial]
     fn check_preserves_every_persisted_value_for_absent_and_advancing_pins() {
@@ -2590,6 +2601,40 @@ pub(super) mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         for rotate in [false, true] {
+            let mut fixture = Fixture::new();
+            if rotate {
+                fixture.run().unwrap();
+                fixture.preview.take();
+                fixture.args.rotate = true;
+            }
+            // The fixture supplies both of its usual owner variables automatically.
+            const MISSING_VAR: &str = "ENABLE_MISSING_OWNER_TEST";
+            fixture.args.secret_env = Some(MISSING_VAR.into());
+            let _tty = crate::common::tty::tests::test_tty(true, true);
+            drop(acquire(&fixture.path()).unwrap());
+            let before = wallet_state(&fixture);
+            for value in [None, Some("".as_ref())] {
+                let _env = ScopedEnvVar::new(MISSING_VAR, value);
+                for yes in [false, true] {
+                    fixture.args.yes = yes;
+                    let (code, message) = fixture.run().unwrap_err();
+                    assert_eq!(code, super::super::sign_policy::INVALID_OWNER_SEED);
+                    assert!(!message.contains(MISSING_VAR));
+                    assert!(!message.contains("--previous-owner-secret-env"));
+                    assert!(fixture.preview.borrow().is_empty());
+                    assert_eq!(wallet_state(&fixture), before);
+                }
+            }
+            fixture.args.secret_env = None;
+            fixture.args.rotate = false;
+            fixture.args.yes = false;
+            assert_eq!(check_native_body(&mut fixture).unwrap()["valid"], rotate);
+            assert_eq!(
+                native_state(&mut fixture).unwrap()["state"],
+                if rotate { "enabled" } else { "absent" }
+            );
+            assert!(fixture.preview.borrow().is_empty());
+
             for defect in [
                 "version",
                 "passkeys",
@@ -3578,6 +3623,7 @@ pub(super) mod tests {
         fixture.args.rotate = true;
         let output = fixture.run().unwrap();
         assert_eq!(output["rotated"], true);
+        assert_next(&output, true);
         assert_ne!(get(&fixture.nonce_ref()).unwrap(), old_nonce);
         let mut old = before.parse::<toml_edit::DocumentMut>().unwrap();
         old["sequence"] = toml_edit::value(8);
@@ -3585,8 +3631,7 @@ pub(super) mod tests {
         old["contract_transfer_max_fee_stroops"] = toml_edit::value(1_000_000);
         old["mainnet"]["installation_nonce_sha256"] =
             toml_edit::value(output["installation_nonce_sha256"].as_str().unwrap());
-        let mut current =
-            parse_policy_body(&std::fs::read_to_string(fixture.path()).unwrap()).unwrap();
+        let mut current = fixture.written_document();
         current.remove("signature");
         assert_eq!(current.to_string(), old.to_string());
         fixture.verify_signed(8);
@@ -4632,6 +4677,7 @@ pub(super) mod tests {
     #[test]
     #[serial]
     fn enable_check_summarizes_without_writes() {
+        let _tty = crate::common::tty::tests::test_tty(true, true);
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -4732,14 +4778,41 @@ pub(super) mod tests {
 
     #[test]
     #[serial]
+    fn enable_and_rotate_keep_verified_summaries_only_for_redirected_output() {
+        use crate::common::tty::tests::test_tty_streams;
+
+        for (stdout, stderr) in [(true, true), (false, false), (false, true)] {
+            let _tty = test_tty_streams(stderr, stdout, stderr);
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            let mut fixture = Fixture::new();
+            for rotate in [false, true] {
+                fixture.args.rotate = rotate;
+                let output = fixture.run().unwrap();
+                assert_eq!(output["rotated"], rotate);
+                if stdout && stderr {
+                    assert!(output.get("spending_summary").is_none());
+                } else {
+                    let doc = fixture.written_document();
+                    let expected =
+                        summarize_for_profile(&doc, &fixture.profile, AuthorityStatus::Verified);
+                    assert_eq!(output["spending_summary"], serde_json::json!(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
     fn enable_preview_shows_bound_body() {
+        let _tty = crate::common::tty::tests::test_tty(false, false);
         use stellar_agent_core::policy::v1::parse_approval_credentials;
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let fixture = Fixture::new();
         let result = fixture.run().unwrap();
         let text = String::from_utf8(fixture.preview.borrow().clone()).unwrap();
-        let doc = parse_policy_body(&std::fs::read_to_string(fixture.path()).unwrap()).unwrap();
+        let doc = fixture.written_document();
         let fingerprint = parse_approval_credentials(doc["mainnet"].get("approval_credentials"))
             .unwrap()[0]
             .fingerprint();
@@ -4770,6 +4843,7 @@ pub(super) mod tests {
     #[test]
     #[serial]
     fn a_pinned_installation_previews_an_unsigned_body() {
+        let _tty = crate::common::tty::tests::test_tty(false, false);
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -5038,6 +5112,7 @@ pub(super) mod tests {
     #[test]
     #[serial]
     fn contract_fee_mainnet_report_tracks_verified_bytes() {
+        let _tty = crate::common::tty::tests::test_tty(false, false);
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let mut fixture = Fixture::new();

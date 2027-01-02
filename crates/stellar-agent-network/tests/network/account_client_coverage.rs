@@ -392,14 +392,7 @@ fn stellar_rpc_client_url_matches_construction_host() {
 /// server is unavailable.
 #[tokio::test]
 async fn client_get_ledger_entries_server_down_returns_rpc_unreachable() {
-    // Bind to a port and immediately drop it so the port is closed.
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        listener.local_addr().expect("local_addr").port()
-    };
-    let url = format!("http://127.0.0.1:{port}");
-
-    let client = StellarRpcClient::new(&url).expect("URL parses");
+    let client = StellarRpcClient::new("http://127.0.0.1:1").expect("URL parses");
     let result = client.get_ledger_entries(&[]).await;
 
     assert!(result.is_err(), "closed port must produce an error");
@@ -439,12 +432,7 @@ async fn client_get_health_happy_path() {
 /// `get_health` with the server down must return `NetworkError::RpcUnreachable`.
 #[tokio::test]
 async fn client_get_health_server_down_returns_rpc_unreachable() {
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        listener.local_addr().expect("local_addr").port()
-    };
-    let url = format!("http://127.0.0.1:{port}");
-    let client = StellarRpcClient::new(&url).expect("URL parses");
+    let client = StellarRpcClient::new("http://127.0.0.1:1").expect("URL parses");
 
     let result = client.get_health().await;
 
@@ -479,12 +467,7 @@ async fn client_get_health_http_500_returns_rpc_unreachable() {
 /// `get_fee_stats` with the server down must return `NetworkError::RpcUnreachable`.
 #[tokio::test]
 async fn client_get_fee_stats_server_down_returns_rpc_unreachable() {
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        listener.local_addr().expect("local_addr").port()
-    };
-    let url = format!("http://127.0.0.1:{port}");
-    let client = StellarRpcClient::new(&url).expect("URL parses");
+    let client = StellarRpcClient::new("http://127.0.0.1:1").expect("URL parses");
 
     let result = client.get_fee_stats().await;
 
@@ -499,13 +482,9 @@ async fn client_get_fee_stats_server_down_returns_rpc_unreachable() {
 /// port in the error's `url` field. Credentials and paths are excluded.
 #[tokio::test]
 async fn client_error_url_is_authority_only_no_credentials_or_path() {
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        listener.local_addr().expect("local_addr").port()
-    };
     // Credentials and a path exercise redaction at either failure boundary.
-    let url_with_creds = format!("http://user:secret@127.0.0.1:{port}/rpc/path");
-    let client_result = StellarRpcClient::new(&url_with_creds);
+    let url_with_creds = "http://user:secret@127.0.0.1:1/rpc/path";
+    let client_result = StellarRpcClient::new(url_with_creds);
 
     match client_result {
         Ok(client) => {
@@ -515,8 +494,7 @@ async fn client_error_url_is_authority_only_no_credentials_or_path() {
                 _ => panic!("expected RpcUnreachable, got: {err:?}"),
             };
             assert_eq!(
-                url_in_err,
-                format!("http://127.0.0.1:{port}"),
+                url_in_err, "http://127.0.0.1:1",
                 "error url must be authority-only with no credentials or path"
             );
             assert!(
@@ -547,12 +525,7 @@ async fn client_error_url_is_authority_only_no_credentials_or_path() {
 /// `RpcUnreachable` or `RpcTimeout` depending on transport; both are `Network`.
 #[tokio::test]
 async fn fetch_account_rpc_unreachable_maps_to_network_category() {
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        listener.local_addr().expect("local_addr").port()
-    };
-    let url = format!("http://127.0.0.1:{port}");
-    let client = StellarRpcClient::new(&url).expect("URL parses");
+    let client = StellarRpcClient::new("http://127.0.0.1:1").expect("URL parses");
 
     let err = fetch_account(&client, FUNDED_ADDRESS, &[])
         .await

@@ -356,7 +356,7 @@ impl crate::decision::ConsentRecording for RecordingConsent {
         let unavailable = self
             .origin_unavailable
             .load(std::sync::atomic::Ordering::SeqCst);
-        fixtures::mark_revoked(
+        fixtures::mark_inbox_views(
             views,
             self.inbox_path.as_deref(),
             (!unavailable).then_some(&self.revoked_nonces),
@@ -539,9 +539,10 @@ async fn revocation_control_matches_record_eligibility() {
         }
         let nonce = h.insert(entry);
         let html = page(&nonce).await;
+        assert!(html.contains(r#"id="reject-btn""#));
         for marker in [
             "id=\"revoke-btn\" type=\"button\">Block this request</button>",
-            "Nothing is approved yet. After a block, this request can never be approved.",
+            r#"<p id="revoke-note">Reject and Block both refuse this request. Block also closes its record in the wallet, so that it can never be approved. Nothing is approved yet.</p>"#,
             "id=\"revoke-data\"",
             "/static/revoke.js",
             "/static/revoke.css",
@@ -605,6 +606,7 @@ async fn revocation_control_matches_record_eligibility() {
                 assert!(html.contains(shown), "{shown}: {html}");
             }
             assert!(!html.contains("<button"), "{html}");
+            assert!(!html.contains("revoke-note"), "{html}");
         }
     }
     assert!(
@@ -922,7 +924,7 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "app_shared.js",
-        "b424f78574004755bfd2ecb736202944176da4b6914f2cbfe4a3048aacba3c5c",
+        "a30ca3d09ea31072f8a959d3bb2c0f4ca0d2250f5c85c3d21a0aa34fa614e0dd",
     ),
     (
         "mainnet-presence.js",
@@ -1918,10 +1920,13 @@ async fn inbox_get_renders_for_authenticated_session() {
 #[tokio::test]
 #[serial]
 async fn inbox_sinks_carry_a_bidi_memo_escaped() {
+    use stellar_agent_core::approval::fixtures::INBOX_REFERENCE;
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let h = Harness::new("inbox-bidi");
+    let mut h = Harness::new("inbox-bidi");
+    let ctx = Arc::try_unwrap(h.state.ctx).ok().unwrap();
+    h.state.ctx = Arc::new(ctx.with_consent_recording(Arc::new(RecordingConsent::default())));
     let cookie = h.bootstrap().await;
     // The envelope carries the memo; the stored summary memo, which no
     // surface displays, is absent.
@@ -1962,6 +1967,8 @@ async fn inbox_sinks_carry_a_bidi_memo_escaped() {
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = to_bytes(resp.into_body(), 256 * 1024).await.unwrap();
     let html = std::str::from_utf8(&bytes).unwrap();
+    let island = json_island(html, "pending-data");
+    assert!(!html.contains(INBOX_REFERENCE));
     assert!(html.contains(r#""value":"memo\\u{202e}""#), "{html}");
     assert!(!html.contains('\u{202e}'), "{html}");
 
@@ -1971,6 +1978,9 @@ async fn inbox_sinks_carry_a_bidi_memo_escaped() {
     let body = std::str::from_utf8(&bytes).unwrap();
     assert!(!body.contains('\u{202e}'), "{body}");
     let json: serde_json::Value = serde_json::from_str(body).unwrap();
+    for data in [&island, &json] {
+        assert_eq!(data["pending"][0]["agent_reference"], INBOX_REFERENCE);
+    }
     assert_eq!(
         json["pending"][0]["summary"]["memo"]["value"],
         r"memo\u{202e}"

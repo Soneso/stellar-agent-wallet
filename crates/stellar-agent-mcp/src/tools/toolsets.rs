@@ -1078,10 +1078,11 @@ impl WalletServer {
             }
         };
 
-        let approvals_dir = self.resolve_approval_dir().map_err(|e| {
-            rmcp::ErrorData::internal_error(format!("approval.dir_error: {e}"), None)
-        })?;
-        let store_path = approvals_dir.join(format!("{}.toml", self.profile_name_for_approval()));
+        let store_path = self
+            .approval_store_path(&self.profile_name_for_approval())
+            .map_err(|e| {
+                rmcp::ErrorData::internal_error(format!("approval.dir_error: {e}"), None)
+            })?;
         // The protected record is read before the pending store opens, in the
         // commit's lock order. It also refuses a replay while a consuming writer
         // holds the pending store.

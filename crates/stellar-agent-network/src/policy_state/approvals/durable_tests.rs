@@ -1244,7 +1244,7 @@ impl IntentFx {
                     },
                     intent: IntentSlot::Canonical {
                         intent_digest: *intent.digest().as_bytes(),
-                        intent: serde_json::json!({"op":"pay"}),
+                        intent: serde_json::json!(intent),
                     },
                     envelope_xdr: None,
                     prepared_decision: None,
@@ -1868,6 +1868,19 @@ fn durable_intent_consent_refuses_after_a_resign() {
     let fx = IntentFx::new(300_000);
     let decision = fx.fixture.decision(300_000);
     assert!(fx.verify(&fx.facts, &decision, fx.at()).is_ok());
+    let store = PersistedWindowStore::for_profile(fx.fixture.name());
+    let status = ApprovalStatus::new(&store, fx.fixture.profile());
+    let mut inbox =
+        stellar_agent_core::approval::PendingApprovalStore::open(fx.fixture.store_path())
+            .unwrap()
+            .snapshot(fx.at());
+    status.inbox_states(&mut inbox).unwrap();
+    let consent = fx.facts.record().consent.as_ref().unwrap();
+    assert!(consent.execution_expires_at_ms > inbox[0].expires_at_unix_ms);
+    assert_eq!(
+        inbox[0].execution_expires_at_ms,
+        Some(consent.execution_expires_at_ms)
+    );
     let body = std::fs::read_to_string(fx.fixture.policy_path()).unwrap();
     fx.fixture.write_signed(
         &body
@@ -1876,6 +1889,12 @@ fn durable_intent_consent_refuses_after_a_resign() {
             .unwrap()
             .replace("sequence = 1", "sequence = 2"),
     );
+    status.inbox_states(&mut inbox).unwrap();
+    assert_eq!(
+        inbox[0].invalidated_reason,
+        Some(stellar_agent_core::approval::inspection::InspectionReason::PolicyResigned)
+    );
+    assert_eq!(inbox[0].execution_expires_at_ms, None);
     assert_eq!(
         fx.verify(&fx.facts, &decision, fx.at()).unwrap_err().code(),
         "approval.presence_policy_unavailable"

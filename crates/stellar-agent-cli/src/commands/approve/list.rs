@@ -6,6 +6,7 @@
 use clap::Args;
 use serde::Serialize;
 
+use stellar_agent_approval_ui::AGENT_REFERENCE_LABEL;
 use stellar_agent_core::amount::amount_with_stroops;
 use stellar_agent_core::approval::view::format_trustline_limit;
 use stellar_agent_core::approval::{ApprovalKind, ApprovalSummaryView, PendingApprovalView};
@@ -13,7 +14,9 @@ use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::profile::name::shell_word;
 
-use super::common::{approval_now_unix_ms, open_profile_store, store_profile_name};
+use super::common::{
+    ExecutionExpiry, approval_now_unix_ms, open_profile_store, store_profile_name,
+};
 use crate::common::help;
 use crate::common::render::{escape_for_terminal, print_success, print_table_error, render_json};
 
@@ -32,7 +35,31 @@ pub(super) struct ListArgs {
 }
 
 #[derive(Debug, Serialize)]
-struct ListData {
+struct ListRow<'a> {
+    #[serde(flatten)]
+    view: &'a PendingApprovalView,
+    expires_at_utc: String,
+    #[serde(flatten)]
+    execution: Option<ExecutionExpiry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    business_id: Option<&'a str>,
+}
+
+impl<'a> ListRow<'a> {
+    fn new(view: &'a PendingApprovalView) -> Self {
+        Self {
+            view,
+            expires_at_utc: stellar_agent_core::timefmt::unix_ms_to_rfc3339(
+                view.expires_at_unix_ms,
+            ),
+            execution: view.execution_expires_at_ms.map(ExecutionExpiry::new),
+            business_id: view.agent_reference.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ListData<'a> {
     /// Absent when no profile of that name is stored.
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
@@ -40,9 +67,9 @@ struct ListData {
     #[serde(skip_serializing_if = "Option::is_none")]
     revocations_checked: Option<bool>,
     /// Entries that have no known final disposition.
-    pending: Vec<PendingApprovalView>,
+    pending: Vec<ListRow<'a>>,
     /// Consumed, rejected, revoked, and invalidated entries.
-    resolved: Vec<PendingApprovalView>,
+    resolved: Vec<ListRow<'a>>,
     /// Counts the hidden entries too.
     expired_count: usize,
 }
@@ -67,17 +94,27 @@ pub(super) async fn run(args: ListArgs) -> i32 {
 
     let mut listed = store.snapshot(now_ms);
     drop(store);
-    let expired_count = listed.iter().filter(|v| v.expired).count();
-    listed.retain(|v| args.include_expired || !v.expired);
-    let states = if listed.iter().any(|view| !view.is_tombstone()) {
+    // Mark the full snapshot so hiding an expired original cannot promote a copy.
+    let states = if listed.iter().any(|view| {
+        !view.is_tombstone() && (args.include_expired || !view.expired || view.attested)
+    }) {
         super::common::approval_states(&profile_name, Some(&mut listed))
             .and_then(|result| result.states)
     } else {
         Ok(Default::default())
     };
+    // A consented intent can outlive the waiting period. A shorter use window
+    // changes the countdown but does not make the inbox entry collectible.
+    for view in &mut listed {
+        if view.execution_expires_at_ms.is_some_and(|end| now_ms < end) {
+            view.expired = false;
+        }
+    }
+    let expired_count = listed.iter().filter(|v| v.expired).count();
+    listed.retain(|view| args.include_expired || !view.expired);
     let mut resolved = Vec::new();
     let mut pending = Vec::new();
-    for view in listed {
+    for view in &listed {
         use stellar_agent_network::policy_state::ApprovalState;
         let state = states
             .as_ref()
@@ -88,9 +125,9 @@ pub(super) async fn run(args: ListArgs) -> i32 {
             || view.invalidated_reason.is_some()
             || state == Some(&ApprovalState::Consumed)
         {
-            resolved.push(view);
+            resolved.push(ListRow::new(view));
         } else {
-            pending.push(view);
+            pending.push(ListRow::new(view));
         }
     }
 
@@ -129,7 +166,12 @@ const SIGNER_CHANGED_LABEL: &str = "Signer changed";
 
 /// `store_name` names the store that was read. The command in the note needs it
 /// also when no saved profile has that name and `data.profile` is absent.
-fn render_table(data: &ListData, store_name: &str, now_ms: u64, include_expired: bool) -> String {
+fn render_table(
+    data: &ListData<'_>,
+    store_name: &str,
+    now_ms: u64,
+    include_expired: bool,
+) -> String {
     let mut lines = Vec::new();
     if data.pending.is_empty() {
         match &data.profile {
@@ -137,14 +179,15 @@ fn render_table(data: &ListData, store_name: &str, now_ms: u64, include_expired:
             None => lines.push("No pending approvals.".to_owned()),
         }
     } else {
-        for view in &data.pending {
-            lines.push(render_pending_row(view, now_ms));
+        for row in &data.pending {
+            lines.push(render_pending_row(row.view, now_ms));
         }
     }
     if !data.resolved.is_empty() {
         lines.push(String::new());
         lines.push("Resolved".to_owned());
-        for view in &data.resolved {
+        for row in &data.resolved {
+            let view = row.view;
             use stellar_agent_core::approval::inspection::InspectionReason;
             if view.is_tombstone() {
                 lines.push(render_pending_row(view, now_ms));
@@ -194,13 +237,14 @@ fn render_pending_row(view: &PendingApprovalView, now_ms: u64) -> String {
         ApprovalSummaryView::Consumed { .. } => SPENT_LABEL,
         _ => view.kind_name,
     };
-    let mut expiry = if view.expired {
+    let (end, expired) = match view.execution_expires_at_ms {
+        Some(end) => (end, now_ms >= end),
+        None => (view.expires_at_unix_ms, view.expired),
+    };
+    let mut expiry = if expired {
         "(expired)".to_owned()
     } else {
-        format!(
-            "(expires in {})",
-            format_expires_in(view.expires_at_unix_ms, now_ms)
-        )
+        format!("(expires in {})", format_expires_in(end, now_ms))
     };
     if view.attested {
         expiry.insert_str(0, "approved  ");
@@ -218,6 +262,12 @@ fn render_row(view: &PendingApprovalView, kind: &str, expiry: Option<String>) ->
         .map(|reason| format!("  reason: {}", escape_for_terminal(reason)))
         .unwrap_or_default();
     let mut row = format!("{nonce}  {kind:<KIND_COLUMN_WIDTH$}  {summary}{reason}");
+    if let Some(reference) = &view.agent_reference {
+        row.push_str(&format!(
+            "  {AGENT_REFERENCE_LABEL}: \"{}\"",
+            escape_for_terminal(reference).replace('"', "\\\"")
+        ));
+    }
     if let Some(expiry) = expiry {
         row.push_str("  ");
         row.push_str(&expiry);
@@ -237,6 +287,7 @@ fn base_account_note(base: Option<&str>) -> String {
 fn render_summary_line(view: &PendingApprovalView) -> String {
     match &view.summary {
         ApprovalSummaryView::Payment {
+            source,
             to,
             to_base,
             amount_stroops,
@@ -246,13 +297,14 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             memo,
             ..
         } => format!(
-            "pay up to {} of {asset} to {to}{}, who receives at least {} of {dest_asset}, memo {}",
+            "pay up to {} of {asset} from {source} to {to}{}, who receives at least {} of {dest_asset}, memo {}",
             amount_with_stroops(i128::from(*amount_stroops), asset),
             base_account_note(to_base.as_deref()),
             amount_with_stroops(i128::from(*dest_amount), dest_asset),
             memo.display()
         ),
         ApprovalSummaryView::Payment {
+            source,
             to,
             to_base,
             amount_stroops,
@@ -260,7 +312,7 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             memo,
             ..
         } => format!(
-            "pay {} of {asset} to {to}{}, memo {}",
+            "pay {} of {asset} from {source} to {to}{}, memo {}",
             amount_with_stroops(i128::from(*amount_stroops), asset),
             base_account_note(to_base.as_deref()),
             memo.display()
@@ -669,6 +721,34 @@ mod tests {
                     .ends_with("(revoked approvals are not marked: submission.record_unavailable)"),
                 "{table}"
             );
+
+            if !consented {
+                // A file edit can copy a nonce that the store refuses to insert twice.
+                let expiry = f.entry.expires_at_unix_ms;
+                let _clock =
+                    test_clock::install(std::sync::Arc::new(MockClock::new(move || Ok(expiry))));
+                let mut copy = f.entry.clone();
+                copy.expires_at_unix_ms += ONE_MINUTE_MS;
+                super::super::status::tests::write_entries(
+                    &f.core.store_path(),
+                    &[f.entry.clone(), copy],
+                );
+                let value: serde_json::Value =
+                    serde_json::from_str(&list(OutputFormat::Json, false).await).unwrap();
+                let data = &value["data"];
+                assert_eq!(data["expired_count"], 1, "{value}");
+                assert_eq!(data["resolved"], serde_json::json!([]));
+                let copy = &data["pending"][0];
+                assert_eq!(copy["approval_nonce"], *nonce);
+                for field in [
+                    "business_id",
+                    "revoked",
+                    "invalidated_reason",
+                    "execution_expires_at_ms",
+                ] {
+                    assert!(copy.get(field).is_none(), "{field}: {copy}");
+                }
+            }
         }
     }
 
@@ -891,7 +971,7 @@ mod tests {
             (
                 true,
                 format!(
-                    "{pending_nonce}  {:<24}  pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"  (expired)\n\nResolved\n{rejected_nonce}  {:<24}  rejected (payment)  (expired)\n(revoked approvals are not marked: validation.profile_not_found)",
+                    "{pending_nonce}  {:<24}  pay 0.1 XLM (1000000 stroops) of XLM from {SOURCE_G} to {DEST_G}, memo text \"hi\"  (expired)\n\nResolved\n{rejected_nonce}  {:<24}  rejected (payment)  (expired)\n(revoked approvals are not marked: validation.profile_not_found)",
                     "PaymentSimulated", "Rejected"
                 ),
             ),
@@ -936,7 +1016,7 @@ mod tests {
             &ListData {
                 revocations_checked: None,
                 profile: Some("default".to_owned()),
-                pending: vec![pending_view.clone()],
+                pending: vec![ListRow::new(&pending_view)],
                 resolved: vec![],
                 expired_count: 0,
             },
@@ -950,8 +1030,8 @@ mod tests {
             &ListData {
                 revocations_checked: None,
                 profile: Some("default".to_owned()),
-                pending: vec![pending_view],
-                resolved: vec![consumed_view.clone(), rejected_view],
+                pending: vec![ListRow::new(&pending_view)],
+                resolved: vec![ListRow::new(&consumed_view), ListRow::new(&rejected_view)],
                 expired_count: 0,
             },
             "default",
@@ -974,7 +1054,7 @@ mod tests {
                 revocations_checked: None,
                 profile: Some("default".to_owned()),
                 pending: vec![],
-                resolved: vec![consumed_view],
+                resolved: vec![ListRow::new(&consumed_view)],
                 expired_count: 1,
             },
             "default",
@@ -1020,6 +1100,62 @@ mod tests {
         entry.created_at_unix_ms = created_ms;
         entry.expires_at_unix_ms = created_ms + ttl_ms;
         entry
+    }
+
+    #[test]
+    fn list_shows_the_agent_reference_only_on_the_linked_payment() {
+        const NOW: u64 = 1_700_000_000_000;
+        let mut payments = [None, Some("invoice\"42")].map(|reference| {
+            let entry = make_timed_payment(NOW, ONE_MINUTE_MS);
+            let mut view = PendingApprovalView::from_entry(&entry, NOW);
+            view.agent_reference = reference.map(str::to_owned);
+            view
+        });
+        for revoked in [false, true] {
+            for view in &mut payments {
+                view.revoked = revoked;
+            }
+            let mut data = ListData {
+                profile: None,
+                revocations_checked: None,
+                pending: vec![],
+                resolved: vec![],
+                expired_count: 0,
+            };
+            let (section, rows) = if revoked {
+                ("resolved", &mut data.resolved)
+            } else {
+                ("pending", &mut data.pending)
+            };
+            rows.extend(payments.iter().map(ListRow::new));
+            let table = render_table(&data, "default", NOW, false);
+            let json = serde_json::to_value(&data).unwrap();
+            for (index, view) in payments.iter().enumerate() {
+                let row = &json[section][index];
+                assert_eq!(row["approval_nonce"], view.approval_nonce);
+                assert_eq!(row["expires_at_utc"], "2023-11-14T22:14:20Z");
+                assert!(row.get("execution_expires_at_ms").is_none());
+                assert!(row.get("execution_expires_at_utc").is_none());
+                let line = table
+                    .lines()
+                    .find(|line| line.starts_with(&view.approval_nonce))
+                    .unwrap();
+                if let Some(reference) = &view.agent_reference {
+                    assert_eq!(row["business_id"], reference.as_str());
+                    let suffix = if revoked { "" } else { "  (expires in 1m00s)" };
+                    assert!(
+                        line.ends_with(&format!(
+                            r#"  Reference from the agent: "invoice\"42"{suffix}"#
+                        )),
+                        "{line}"
+                    );
+                } else {
+                    assert!(row.get("business_id").is_none());
+                    assert!(!line.contains(AGENT_REFERENCE_LABEL));
+                    assert!(!line.contains("invoice"));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1074,6 +1210,26 @@ mod tests {
 
         let live_pending = pending_view(LIVE_TTL_MS);
         let expired_pending = pending_view(EXPIRED_TTL_MS);
+        let mut approved = live_pending.clone();
+        approved.attested = true;
+        approved.execution_expires_at_ms = Some(NOW_MS);
+        for (now, suffix) in [
+            (NOW_MS - ONE_MINUTE_MS, "approved  (expires in 1m00s)"),
+            (NOW_MS, "approved  (expired)"),
+        ] {
+            let line = render_pending_row(&approved, now);
+            assert!(line.ends_with(suffix), "{line}");
+            let row = serde_json::to_value(ListRow::new(&approved)).unwrap();
+            assert_eq!(row["execution_expires_at_ms"], NOW_MS);
+            assert_eq!(row["execution_expires_at_utc"], "2023-11-14T22:22:20Z");
+            assert_eq!(row["expires_at_unix_ms"], CREATED_MS + LIVE_TTL_MS);
+        }
+
+        let mut extended = expired_pending.clone();
+        extended.attested = true;
+        extended.execution_expires_at_ms = Some(NOW_MS + ONE_MINUTE_MS);
+        assert!(render_pending_row(&extended, NOW_MS).ends_with("approved  (expires in 1m00s)"));
+
         let (live_consumed, live_tx_redacted) = consumed_at(LIVE_TTL_MS);
         let (expired_consumed, expired_tx_redacted) = consumed_at(EXPIRED_TTL_MS);
         let live_rejected = rejected_at(LIVE_TTL_MS);
@@ -1087,11 +1243,11 @@ mod tests {
         assert!(expired_rejected.expired);
 
         let expected_live_pending = format!(
-            "{}  {:<KIND_COLUMN_WIDTH$}  pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"  (expires in 1m00s)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  pay 0.1 XLM (1000000 stroops) of XLM from {SOURCE_G} to {DEST_G}, memo text \"hi\"  (expires in 1m00s)",
             live_pending.approval_nonce, "PaymentSimulated"
         );
         let expected_expired_pending = format!(
-            "{}  {:<KIND_COLUMN_WIDTH$}  pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"  (expired)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  pay 0.1 XLM (1000000 stroops) of XLM from {SOURCE_G} to {DEST_G}, memo text \"hi\"  (expired)",
             expired_pending.approval_nonce, "PaymentSimulated"
         );
         let expected_live_consumed = format!(
@@ -1140,12 +1296,12 @@ mod tests {
             &ListData {
                 revocations_checked: None,
                 profile: Some("default".to_owned()),
-                pending: vec![live_pending, expired_pending],
+                pending: vec![ListRow::new(&live_pending), ListRow::new(&expired_pending)],
                 resolved: vec![
-                    live_consumed,
-                    expired_consumed,
-                    live_rejected,
-                    expired_rejected,
+                    ListRow::new(&live_consumed),
+                    ListRow::new(&expired_consumed),
+                    ListRow::new(&live_rejected),
+                    ListRow::new(&expired_rejected),
                 ],
                 expired_count: 3,
             },
@@ -1322,7 +1478,9 @@ mod tests {
         let mut view = store.snapshot(0).into_iter().next().unwrap();
         assert_eq!(
             render_summary_line(&view),
-            format!("pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"")
+            format!(
+                "pay 0.1 XLM (1000000 stroops) of XLM from {SOURCE_G} to {DEST_G}, memo text \"hi\""
+            )
         );
 
         // Path payment
@@ -1339,7 +1497,7 @@ mod tests {
         assert_eq!(
             render_summary_line(&view),
             format!(
-                "pay up to 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, who receives at least \
+                "pay up to 0.1 XLM (1000000 stroops) of XLM from {SOURCE_G} to {DEST_G}, who receives at least \
                  0.25 USDC (2500000 stroops) of {received}, memo text \"hi\""
             )
         );
@@ -1716,8 +1874,8 @@ mod tests {
 
     /// The pinned digests of [`rendered_list_outputs`].
     const BASE_LIST_OUTPUTS: &[&str] = &[
-        "d478e438e02bc230cddb4098a03441e4b29535ba173ea233f0ac16a11363a942",
-        "981c0a6fb81527d3d8f8367cd0d169843dd32957e57ac557ed950b96196f6a77",
+        "da426cca8f46a9fe706175927c9631f7b1aa83af97f873d88c7cf3c296e1b139",
+        "65c17542981894ace384326ece59cf118fd59b6af6cae634d9cd2b7eb3aa58c0",
         "143a626ceff7975f1a460ef4a7b0f073e02f385235b039afc80fc9f18f59e004",
         "72c3fd5db150991a6340f8ea833424d63e7777a30d9f821c69310606667d9fed",
     ];

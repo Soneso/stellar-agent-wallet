@@ -1357,7 +1357,7 @@ async fn commit_indistinguishability_expired_vs_hmac_mismatch() {
     }
     assert_eq!(
         message_a,
-        "the nonce has expired or does not fit this commit. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise prepare again for a new nonce"
+        "the nonce has expired, does not fit this commit, or was prepared before this server started. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise prepare again for a new nonce"
     );
     // `details` is part of the comparison: an object present on one refusal
     // and absent on another tells the caller which refusal it got.

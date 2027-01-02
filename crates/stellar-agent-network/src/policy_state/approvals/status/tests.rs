@@ -144,13 +144,12 @@ fn approval_status_before_signing_has_no_result() {
     assert_unsent(&inspect_compacted(&fx, now, OperationState::NotSent));
 }
 
-#[test]
-#[serial(clock)]
-#[serial]
-fn approval_status_retains_policy_payment_without_consent() {
+/// A payment bound to the policy digest, alongside the fixture's envelope request.
+pub(in crate::policy_state) fn intent_payment()
+-> (Fx, stellar_agent_core::approval::PendingApproval) {
     use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
 
-    // Keep the request live through the policy change and attempt confirmation.
+    // Long enough for the policy change and attempt, shorter than rejecting_inbox's ten minutes.
     const TTL: u64 = 300_000;
     let fixture = ProtectedConsentFixture::new("approvals");
     let (entry, intent) = fixture.intent_payment(TTL);
@@ -168,6 +167,14 @@ fn approval_status_retains_policy_payment_without_consent() {
         [0; 32],
         TTL,
     );
+    (fx, entry)
+}
+
+#[test]
+#[serial(clock)]
+#[serial]
+fn approval_status_retains_policy_payment_without_consent() {
+    let (mut fx, entry) = intent_payment();
     let record = fx.open().record;
     let now = record.created_at_ms;
     let waiting = fx.wire();
@@ -203,12 +210,30 @@ fn approval_status_retains_policy_payment_without_consent() {
             .unwrap()
             .unwrap();
         assert!(json!(operation)["approval"].is_null());
-        let mut inbox =
-            [stellar_agent_core::approval::PendingApprovalView::from_entry(&entry, now)];
+        use stellar_agent_core::approval::PendingApprovalView;
+        let original = PendingApprovalView::from_entry(&entry, now);
+        let mut inbox = [
+            original.clone(),
+            PendingApprovalView::from_entry(&fx.entry, now),
+            original.clone(),
+        ];
         ApprovalStatus::new(&fx.store, fx.fixture.profile())
             .inbox_states(&mut inbox)
             .unwrap();
         assert_eq!(inbox[0].invalidated_reason, None);
+        assert_eq!(inbox[0].agent_reference.as_deref(), Some("order-1"));
+        assert!(json!(inbox[0]).get("agent_reference").is_none());
+        assert_eq!(inbox[1].agent_reference, None);
+        assert_eq!(inbox[2], original);
+        let mut tombstone = original.clone();
+        tombstone.summary = stellar_agent_core::approval::ApprovalSummaryView::Rejected {
+            original_kind_name: original.kind_name.to_owned(),
+        };
+        let mut copies = [tombstone.clone(), original.clone()];
+        ApprovalStatus::new(&fx.store, fx.fixture.profile())
+            .inbox_states(&mut copies)
+            .unwrap();
+        assert_eq!(copies, [tombstone, original]);
     };
     check_attempt(&fx);
     assert_exposure(&inspect(&fx, now).unwrap(), Some(1), Some(FIRST), "unknown");
@@ -243,8 +268,25 @@ fn approval_status_retains_policy_payment_without_consent() {
 fn approval_status_retains_released_payload_after_revoke() {
     for state in [OperationState::PayloadReleased, OperationState::Expired] {
         let mut fx = Fx::x402(300_000);
-        fx.open();
-        let now = fx.consent().record.consent.unwrap().consent_at_ms;
+        let end = fx.open().record.waiting_expires_at_ms;
+        let consent = fx.late_consent();
+        let now = consent.consent_at_ms;
+        assert!(consent.execution_expires_at_ms > end);
+        let mut inbox =
+            [stellar_agent_core::approval::PendingApprovalView::from_entry(&fx.entry, now)];
+        ApprovalStatus::new(&fx.store, fx.fixture.profile())
+            .inbox_states(&mut inbox)
+            .unwrap();
+        assert_eq!(inbox[0].execution_expires_at_ms, Some(end));
+        let active = inspect(&fx, end - 1).unwrap();
+        assert_eq!(active["state"], "attested");
+        assert_eq!(active["expires_at_ms"], end);
+        assert_eq!(active["execution_expires_at_ms"], end);
+        assert_eq!(
+            active["execution_expires_at_utc"],
+            active["waiting_expires_at_utc"]
+        );
+        assert_eq!(inspect(&fx, end).unwrap()["state"], "expired");
         let request = x402_intent_request(&fx);
         expose(&mut fx, &request);
         let id = fx.operation;
@@ -429,13 +471,32 @@ fn approval_status_keeps_open_attempts_until_retention_after_close() {
 #[serial]
 fn approval_status_durable_lifecycle_and_clock_views() {
     for consumed in [false, true] {
-        let mut fx = Fx::new(300_000);
+        let mut fx = Fx::new(super::super::APPROVAL_RULE_TTL_MAX_MS);
         let record = fx.open().record;
         assert_eq!(
             inspect(&fx, record.created_at_ms).unwrap()["state"],
             "pending"
         );
+        let mut inbox = [
+            stellar_agent_core::approval::PendingApprovalView::from_entry(
+                &fx.entry,
+                record.created_at_ms,
+            ),
+        ];
+        let mark = |fx: &Fx, inbox: &mut [_]| {
+            ApprovalStatus::new(&fx.store, fx.fixture.profile())
+                .inbox_states(inbox)
+                .unwrap();
+        };
+        mark(&fx, &mut inbox);
+        assert_eq!(inbox[0].execution_expires_at_ms, None);
         let consent = fx.consent().record.consent.unwrap();
+        mark(&fx, &mut inbox);
+        assert_eq!(
+            inbox[0].execution_expires_at_ms,
+            Some(consent.execution_expires_at_ms)
+        );
+        assert!(json!(inbox[0]).get("execution_expires_at_ms").is_none());
         let before = fx.bytes();
         assert_eq!(
             inspect(&fx, consent.execution_expires_at_ms).unwrap()["state"],
@@ -443,6 +504,13 @@ fn approval_status_durable_lifecycle_and_clock_views() {
             "expiry uses the supplied exclusive boundary"
         );
         let restored = inspect(&fx, consent.consent_at_ms).unwrap();
+        for field in ["expires_at", "waiting_expires_at", "execution_expires_at"] {
+            let ms = restored[format!("{field}_ms")].as_u64().unwrap();
+            assert_eq!(
+                restored[format!("{field}_utc")],
+                stellar_agent_core::timefmt::unix_ms_to_rfc3339(ms)
+            );
+        }
         assert_eq!(
             restored["state"], "attested",
             "observational expiry has no durable watermark"
@@ -469,6 +537,8 @@ fn approval_status_durable_lifecycle_and_clock_views() {
             let id = fx.id();
             fx.recorder().revoke(id).unwrap();
         }
+        mark(&fx, &mut inbox);
+        assert_eq!(inbox[0].execution_expires_at_ms, None);
         let state = if consumed { "consumed" } else { "revoked" };
         let before = fx.bytes();
         for now in [0, consent.execution_expires_at_ms] {
@@ -685,7 +755,7 @@ fn a_settled_record_keeps_its_state_beside_a_rejection() {
 
 /// An inbox that holds a rejection of the fixture's request, made at `now` and
 /// valid for ten minutes.
-fn rejecting_inbox(fx: &Fx, now: u64) -> std::path::PathBuf {
+pub(in crate::policy_state) fn rejecting_inbox(fx: &Fx, now: u64) -> std::path::PathBuf {
     let path = fx.fixture.home().join("rejecting.toml");
     let mut inbox = stellar_agent_core::approval::PendingApprovalStore::open(path.clone()).unwrap();
     inbox.insert(fx.entry.clone(), now).unwrap();

@@ -30,6 +30,15 @@ pub struct PendingApprovalView {
     /// Id the operator passes to `approve --id`.
     pub approval_nonce: String,
 
+    /// The linked operation's business ID, for display on inbox cards and in the approval list.
+    #[serde(skip)]
+    pub agent_reference: Option<String>,
+
+    /// Exclusive use deadline for a pending, consented approval without an invalidation.
+    /// Revoked, used, and invalidated requests have no use deadline in the CLI list.
+    #[serde(skip)]
+    pub execution_expires_at_ms: Option<u64>,
+
     /// Name of the entry's kind, as [`ApprovalKind::kind_name`] gives it.
     pub kind_name: &'static str,
 
@@ -1023,6 +1032,8 @@ impl PendingApprovalView {
             attested,
             revoked: false,
             invalidated_reason: None,
+            agent_reference: None,
+            execution_expires_at_ms: None,
             summary,
             sac_fee_consent: None,
         }

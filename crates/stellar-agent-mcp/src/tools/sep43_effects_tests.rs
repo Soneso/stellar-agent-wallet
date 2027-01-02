@@ -3431,7 +3431,10 @@ async fn an_escalated_payment_returns_a_pending_approval_and_signs_nothing() {
     );
     assert!(!instructions.contains("attestation"), "{instructions}");
     let entry = fx.entry(&nonce_of(&approval));
-    assert_eq!(approval["expires_at_unix_ms"], entry.expires_at_unix_ms);
+    stellar_agent_core::approval::fixtures::assert_approval_expiry(
+        &approval,
+        entry.expires_at_unix_ms,
+    );
     let ApprovalKind::PaymentSimulated {
         envelope_sha256_hex,
         summary_to,

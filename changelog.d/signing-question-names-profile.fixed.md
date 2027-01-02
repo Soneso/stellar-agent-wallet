@@ -1,0 +1,1 @@
+- Before "Sign these rules?", the wallet names the profile, the network, and the file again.

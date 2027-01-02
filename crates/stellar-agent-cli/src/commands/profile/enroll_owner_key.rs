@@ -333,7 +333,15 @@ fn authorize_at(
     let window_key = &scoped.policy_window_state_key_id;
     let pin_absent = || {
         let pin_entry = policy_pin_entry_ref(window_key);
-        let detail = if nonce {
+        let detail = if nonce
+            && *window_key != KeyringEntryRef::default_policy_window_state_key(profile_name)
+        {
+            format!(
+                "the window key in the file of profile '{profile_name}' is not its own, and no \
+                 policy pin is stored under it; check `policy_window_state_key_id` in the profile \
+                 file before you try again"
+            )
+        } else if nonce {
             let nonce_entry = protections_enablement_entry_ref(window_key);
             format!(
                 "profile '{profile_name}' holds an enablement nonce at keyring service \
@@ -1605,6 +1613,35 @@ mod tests {
         }
         let (status, output) = f.enroll(&f.var, true).await;
         assert_eq!(status, 0, "{output:?}");
+    }
+
+    #[test]
+    #[serial]
+    fn a_foreign_nonce_without_a_pin_stays_in_the_keyring() {
+        use stellar_agent_core::profile::schema::protections_enablement_entry_ref;
+
+        keyring_mock::install().unwrap();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let name = "operator";
+        let mut profile = profile_for(name);
+        profile.policy_window_state_key_id =
+            KeyringEntryRef::default_policy_window_state_key("other");
+        let coord = protections_enablement_entry_ref(&profile.policy_window_state_key_id);
+        let entry = KeyringEntry::new(&coord.service, &coord.account).unwrap();
+        entry.set_password(NONCE).unwrap();
+
+        let refusal = authorize_owner_write(&profile, name, &[0; 32])
+            .err()
+            .unwrap()
+            .error
+            .unwrap();
+        assert_eq!(refusal.code, "policy.pin_absent");
+        assert_eq!(
+            refusal.message,
+            "the window key in the file of profile 'operator' is not its own, and no policy pin is stored under it; check `policy_window_state_key_id` in the profile file before you try again; no entry was written"
+        );
+        assert_eq!(entry.get_password().unwrap(), NONCE);
     }
 
     /// A window-state key moved in the profile file would select an empty pin

@@ -1,0 +1,2 @@
+- `approve`, `approve list`, `approve status`, and the commands and tools that ask for an approval give the end of the request as a readable UTC time beside the milliseconds. On a protected profile, `approve` and `approve list` also say until when an approved request can be used, and the list no longer hides the request before that time.
+- On a protected profile, `approve list` shows the reference that the agent gave, so that you can tell two equal requests apart.

@@ -234,15 +234,8 @@ async fn fetch_account_returns_account_not_found_for_unfunded_account() {
 
 #[tokio::test]
 async fn fetch_account_returns_rpc_error_when_server_unreachable() {
-    // Bind to a port and immediately drop so the port is closed.
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        listener.local_addr().expect("local_addr").port()
-    };
-    let unreachable_url = format!("http://127.0.0.1:{port}");
-
     let client =
-        StellarRpcClient::new(&unreachable_url).expect("URL parses even if port is closed");
+        StellarRpcClient::new("http://127.0.0.1:1").expect("URL parses even if port is closed");
 
     let result = fetch_account(&client, FUNDED_ADDRESS, &[]).await;
 

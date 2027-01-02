@@ -457,6 +457,7 @@ fn a_repin_to_the_body_during_the_check_reports_no_usage() {
 #[test]
 #[serial]
 fn the_ceremony_reads_an_earlier_window_state_without_rewriting_it() {
+    let _tty = crate::common::tty::tests::test_tty(false, false);
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());

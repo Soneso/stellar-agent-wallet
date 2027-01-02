@@ -7,6 +7,7 @@ Some(false)
       "approval_nonce": "<volatile>",
       "chain_id": "stellar:mainnet",
       "expires_at_unix_ms": "<volatile>",
+      "expires_at_utc": "<volatile>",
       "profile": "operator",
       "reason": "operator review",
       "summary": {
@@ -18,6 +19,7 @@ Some(false)
         },
         "simulated_fee_stroops": "100",
         "simulated_seq_num": 2,
+        "source": "GAMX62ZD4FWIKMWGVPEDR6WNL2TYTPQMO2ZJEAZUAON7VCZ5G2GWDF7W",
         "to": "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL"
       }
     },
@@ -81,6 +83,7 @@ Some(false)
       "approval_nonce": "<volatile>",
       "chain_id": "stellar:mainnet",
       "expires_at_unix_ms": "<volatile>",
+      "expires_at_utc": "<volatile>",
       "profile": "operator",
       "reason": "operator review",
       "summary": {
@@ -153,6 +156,7 @@ Some(false)
       "approval_nonce": "<volatile>",
       "chain_id": "stellar:mainnet",
       "expires_at_unix_ms": "<volatile>",
+      "expires_at_utc": "<volatile>",
       "profile": "operator",
       "reason": "operator review",
       "summary": {
@@ -218,6 +222,7 @@ Some(false)
       "approval_nonce": "<volatile>",
       "chain_id": "stellar:mainnet",
       "expires_at_unix_ms": "<volatile>",
+      "expires_at_utc": "<volatile>",
       "profile": "operator",
       "reason": "operator review",
       "summary": {
@@ -298,6 +303,7 @@ Some(false)
       "chain_id": "stellar:mainnet",
       "endpoint_host": "rpc.example.invalid",
       "expires_at_unix_ms": "<volatile>",
+      "expires_at_utc": "<volatile>",
       "instructions": "The owner runs `stellar-agent approve --id <volatile> --profile operator` in their own terminal, then repeat this call with approval_nonce",
       "profile": "operator",
       "reason": "operator review",
@@ -342,6 +348,7 @@ Some(false)
       "chain_id": "stellar:mainnet",
       "endpoint_host": "rpc.example.invalid",
       "expires_at_unix_ms": "<volatile>",
+      "expires_at_utc": "<volatile>",
       "instructions": "The owner runs `stellar-agent approve --id <volatile> --profile operator` in their own terminal, then repeat this call with approval_nonce",
       "profile": "operator",
       "reason": "operator review",

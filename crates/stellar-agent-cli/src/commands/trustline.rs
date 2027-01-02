@@ -370,6 +370,7 @@ impl<'a> TrustlineRun<'a> {
             "opt_in_approval": {
                 "approval_nonce": nonce,
                 "expires_at_unix_ms": expires_at_unix_ms,
+                "expires_at_utc": stellar_agent_core::timefmt::unix_ms_to_rfc3339(expires_at_unix_ms),
                 "instructions": format!(
                     "The owner runs `{}` to record the clawback opt-in, then re-invoke trustline.",
                     approve_hint(&nonce, self.name)
@@ -4376,7 +4377,10 @@ pub(crate) mod tests {
         assert_eq!(requests.len(), 1, "{requests:?}");
         let named = &first["data"]["opt_in_approval"];
         assert_eq!(named["approval_nonce"], requests[0].approval_nonce);
-        assert_eq!(named["expires_at_unix_ms"], requests[0].expires_at_unix_ms);
+        stellar_agent_core::approval::fixtures::assert_approval_expiry(
+            named,
+            requests[0].expires_at_unix_ms,
+        );
     }
 
     /// Consents to the opt-in the refused run in `refused` parked. The answer

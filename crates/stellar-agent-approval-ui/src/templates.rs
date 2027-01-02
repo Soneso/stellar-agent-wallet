@@ -78,6 +78,7 @@ pub const INBOX_STYLE: &str = r"
 .empty { text-align: center; padding: 28px 0 6px; }
 .empty .buddy { width: 64px; margin: 0 auto; }
 .empty p { font-size: 13px; color: var(--muted-blue); margin-top: 8px; }
+.ap-meta.agent-reference,
 .ap-meta.muxed,
 .ap-meta.clawback-opt-in,
 .ap-meta.x402-payment,
@@ -142,7 +143,12 @@ pub const DETAIL_STYLE: &str = r"
 }
 ";
 
-/// The entries as JSON for the inbox script.
+// The inbox script uses this name. The CLI exposes the reference as business_id.
+const AGENT_REFERENCE_KEY: &str = "agent_reference";
+/// Labels the agent reference in the inbox, on the passkey page, and in `approve list`.
+pub const AGENT_REFERENCE_LABEL: &str = "Reference from the agent";
+
+/// The entries as JSON for the inbox script, with agent references when available.
 ///
 /// The summary of a trustline gets `limit_text`, and that of a closed or
 /// inconsistent entry gets `original_kind_text`. The fields are only for display,
@@ -168,6 +174,9 @@ pub fn pending_json_value(pending: &[PendingApprovalView]) -> serde_json::Value 
         .iter()
         .map(|view| {
             let mut entry = serde_json::json!(view);
+            if let Some(reference) = &view.agent_reference {
+                entry[AGENT_REFERENCE_KEY] = reference.as_str().into();
+            }
             match &view.summary {
                 ApprovalSummaryView::Trustline {
                     asset_code,
@@ -778,7 +787,7 @@ pub(crate) fn with_revocation_control(page: &str, data: &serde_json::Value) -> S
     let control = format!(
         r#"<section class="revocation">
   <button class="btn" id="revoke-btn" type="button">Block this request</button>
-  <p id="revoke-note">Nothing is approved yet. After a block, this request can never be approved.</p>
+  <p id="revoke-note">Reject and Block both refuse this request. Block also closes its record in the wallet, so that it can never be approved. Nothing is approved yet.</p>
   <div id="revoke-result" role="status"></div>
 </section>
 <script type="application/json" id="revoke-data">{island}</script>
@@ -1062,9 +1071,8 @@ fn reason_block(reason: Option<&str>) -> String {
 }
 
 fn facts_block(nonce: &str, rows: &str, reference_text: Option<&str>) -> String {
-    let reference = reference_text.map_or_else(String::new, |text| {
-        fact_row("Reference from the agent", text)
-    });
+    let reference =
+        reference_text.map_or_else(String::new, |text| fact_row(AGENT_REFERENCE_LABEL, text));
     format!(
         "      <dl class=\"facts\">\n{rows}{reference}{}      </dl>\n",
         fact_row("Approval ID", nonce)

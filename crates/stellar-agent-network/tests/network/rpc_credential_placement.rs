@@ -325,10 +325,7 @@ async fn credential_is_scrubbed_from_json_rpc_transport_and_simulate_errors() {
         assert!(reason.contains("bad key [redacted]"), "{case}: {reason}");
         assert_no_credential(&case, &format!("{err} {err:?} {reason}"));
 
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
-        let error = client(&format!("http://127.0.0.1:{port}/rpc/"), &placement)
+        let error = client("http://127.0.0.1:1/rpc/", &placement)
             .get_health()
             .await
             .err()

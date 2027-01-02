@@ -80,7 +80,7 @@ fn a_fresh_v1_profile_through_inits_order_passes_audit_verify() {
     let order = [
         "enroll-signer",
         "enroll-owner-key",
-        "`policies/ceremony.toml`",
+        &format!("`{}`", home.policy_path(PROFILE).display()),
         "sign-policy",
     ];
     assert_eq!(steps.len(), order.len(), "{steps:?}");

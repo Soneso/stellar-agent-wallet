@@ -334,18 +334,13 @@ fn envelope_mint_caps_at_the_signed_expiry() {
     for child in [false, true] {
         let mut fx = Fx::x402(300_000);
         fx.open();
-        let consent = fx.consent().record.consent.unwrap();
+        let consent = fx.late_consent();
         let end = fx.facts.waiting_expires_at_ms;
         assert!(
             end < consent.execution_expires_at_ms,
             "consent follows creation"
         );
-        let mut request = fx.mint_request();
-        request.authorization_ttl_ms = 600_000;
-        request.consumer = CheckedConsumer::X402Create;
-        request.binding = DomainBinding::Soroban {
-            intent_digest: fx.facts.intent_digest,
-        };
+        let mut request = x402_intent_request(&fx);
         if child {
             request = x402_child_request(&fx, request);
         }
@@ -372,13 +367,14 @@ fn envelope_mint_caps_at_the_signed_expiry() {
                 &fx.store.mint_authorization(fx.fixture.profile(), &short),
                 CheckedPrecondition::LifetimeInvalid,
             );
-            // At the record cap, the record refuses first.
-            fx.clock.set(end);
-            mint_refusal(
-                &fx.store.mint_authorization(fx.fixture.profile(), &next),
-                CheckedPrecondition::ApprovalExpired,
-            );
+            request = next;
         }
+        // At the record cap, both an original request and a continuation refuse.
+        fx.clock.set(end);
+        mint_refusal(
+            &fx.store.mint_authorization(fx.fixture.profile(), &request),
+            CheckedPrecondition::ApprovalExpired,
+        );
     }
 }
 

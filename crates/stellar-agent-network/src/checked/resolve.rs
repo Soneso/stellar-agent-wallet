@@ -3803,13 +3803,10 @@ mod tests {
         const REFUSED_CONNECTION_DEADLINE: Duration = Duration::from_secs(2);
         let f = ResolverFixture::new();
         let server = MockServer::start().await;
-        // A pooled mock server keeps listening after it is dropped, so the
-        // transport case routes to a loopback port with no listener.
+        // A pooled mock server keeps listening after it is dropped. The OS
+        // never assigns port 1 to a mock server that requests port 0.
         let uri = if case == "transport" {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            drop(listener);
-            format!("http://{address}")
+            "http://127.0.0.1:1".to_owned()
         } else {
             server.uri()
         };

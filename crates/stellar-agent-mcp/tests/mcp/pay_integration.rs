@@ -4823,7 +4823,7 @@ async fn transaction_status_confirms_a_timed_out_submission() {
     assert_eq!(retry["error"]["code"], "simulation.divergence", "{retry}");
     assert_eq!(
         retry["error"]["message"],
-        "this call sent nothing, because its values or the account no longer match the prepared transaction. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise commit with the values of the preparation, or prepare again when the account has changed since"
+        "this call sent nothing, because its values or the account no longer match the prepared transaction. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise commit with the values of the preparation, or prepare again when the account has changed since. A new preparation can ask for a new approval"
     );
 
     let status = server

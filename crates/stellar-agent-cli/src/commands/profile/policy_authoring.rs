@@ -90,15 +90,17 @@ use stellar_agent_core::policy::v1::verified::{
 use super::init::passkey_step;
 use super::policy_check::{BootstrapPolicy, validate_bootstrap_policy};
 use super::sign_policy::{
-    OwnerReadError, POLICY_BODY_INVALID, PreparedPolicy, PromptSignError, atomic_write_string,
-    change_owner_hint, prepare_policy, read_owner_pubkey, render_with_signature,
-    sign_with_seed_text, write_failure,
+    INVALID_OWNER_SEED, OWNER_SEED_UNLOCK_FAILED, OwnerReadError, POLICY_BODY_INVALID,
+    PreparedPolicy, PromptSignError, atomic_write_string, change_owner_hint, prepare_policy,
+    read_owner_pubkey, render_with_signature, sign_with_seed_text, write_failure,
 };
 use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
 use crate::common::render;
-use crate::common::spending_preview::{SpendingPreview, with_shown_preview, write_preview_text};
+use crate::common::spending_preview::{
+    SpendingPreview, summary_after_preview, with_shown_preview, write_preview_text,
+};
 use crate::common::tty::{HiddenLine, read_hidden_line, stdin_and_stderr_are_terminals};
 
 pub(super) const CHANGED_DURING_EDIT: &str = "profile.policy_changed_during_edit";
@@ -276,8 +278,25 @@ pub(super) fn pin_read_failure(name: &str, error: PolicyError) -> Failure {
 /// A signature changes the digest that keys the total budget.
 pub(super) const TOTAL_RESTART: &str = "The total budget of these rules starts again at zero.";
 
+/// Canonical intents bind the old policy digest. Other requests can survive a pin advance.
+pub(super) const APPROVALS_ENDED: &str = "Approval requests that were still waiting have ended, except for x402 payments and clawback opt-ins. A payment that you still want needs a new request with a new business ID.";
+
 /// Running services load the signed rules at startup.
 pub(super) const RESTART: &str = "Restart the agent program and, if used, the approval page.";
+
+/// A separate file can advance the pin before the owner installs it.
+pub(super) fn publication_steps(
+    approvals_ended: bool,
+    installed: bool,
+) -> impl Iterator<Item = String> {
+    [
+        approvals_ended.then_some(APPROVALS_ENDED),
+        installed.then_some(RESTART),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::to_owned)
+}
 
 /// Commands validate their arguments before the first profile read.
 pub(super) trait EditCommand {
@@ -704,11 +723,11 @@ where
             Ok(rendered) => rendered,
             Err((code, message)) => return refuse(code, message, shown),
         };
-        if let Err(refusal) =
-            recheck.publish(&load_profile, &mut read_policy, write_policy, &rendered)
-        {
-            return render_refusal(refusal, shown);
-        }
+        let pin_advanced =
+            match recheck.publish(&load_profile, &mut read_policy, write_policy, &rendered) {
+                Ok(advanced) => advanced,
+                Err(refusal) => return render_refusal(refusal, shown),
+            };
         drop(guard);
         tracing::info!(
             "{} the signed policy of profile '{}'",
@@ -722,6 +741,7 @@ where
             edited,
             None,
             Some(Publication {
+                pin_advanced,
                 sequence: first.sequence,
                 digest: stellar_agent_core::hex::encode(&body_digest),
             }),
@@ -812,7 +832,7 @@ where
             log,
             start.profile_name
         );
-        finish(stderr, start, edited, Some(summary), None)
+        finish(stderr, start, edited, summary_after_preview(summary), None)
     }
 }
 
@@ -1148,7 +1168,7 @@ impl Recheck<'_> {
         read_policy: &mut impl FnMut(&Path) -> io::Result<String>,
         write_policy: impl FnOnce(&Path, &str) -> io::Result<()>,
         rendered: &str,
-    ) -> Result<(), Envelope<()>> {
+    ) -> Result<bool, Envelope<()>> {
         let start = self.start;
         self.recheck_owner(load_profile)?;
         let window = start.window_path.as_path();
@@ -1197,7 +1217,7 @@ impl Recheck<'_> {
             ))
         })?;
         drop(lock);
-        Ok(())
+        Ok(pin_advanced)
     }
 }
 
@@ -1257,6 +1277,7 @@ fn draft_next_steps(start: &Start) -> Vec<String> {
 }
 
 struct Publication {
+    pin_advanced: bool,
     sequence: Option<i64>,
     digest: String,
 }
@@ -1286,7 +1307,13 @@ fn finish(
         next_steps: if draft {
             Some(draft_next_steps(start))
         } else {
-            publication.map(|_| vec![RESTART.to_owned()])
+            publication.map(|p| {
+                publication_steps(
+                    p.pin_advanced && start.profile.protection_requirements().is_protected(),
+                    true,
+                )
+                .collect()
+            })
         },
         warnings: edit.warnings,
     };
@@ -1372,8 +1399,8 @@ fn verified_rendering<C: EditCommand>(
 fn sign_failure(error: PromptSignError, enrolled: &[u8; 32]) -> Failure {
     match error {
         PromptSignError::Policy(e) => (e.wire_code(), e.to_string()),
-        PromptSignError::Env(message) => ("sign_policy.invalid_owner_seed", message),
-        PromptSignError::Unlock(message) => ("sign_policy.owner_seed_unlock_failed", message),
+        PromptSignError::Env(message) => (INVALID_OWNER_SEED, message),
+        PromptSignError::Unlock(message) => (OWNER_SEED_UNLOCK_FAILED, message),
         PromptSignError::Mismatch { derived } => {
             let derived_address = stellar_strkey::ed25519::PublicKey(derived)
                 .to_string()
@@ -1683,6 +1710,7 @@ pub(super) mod tests {
     struct Seams {
         load: LoadSeam,
         terminal: bool,
+        stdout_terminal: Option<bool>,
         read_policy: ReadSeam,
         read_seed: Box<dyn FnMut() -> io::Result<Zeroizing<String>>>,
         before_sign: Box<dyn FnOnce()>,
@@ -1701,6 +1729,7 @@ pub(super) mod tests {
             Self {
                 load: Box::new(move |_| Ok(profile.clone())),
                 terminal: true,
+                stdout_terminal: None,
                 read_policy: Box::new(|path| std::fs::read_to_string(path)),
                 read_seed: Box::new(|| Ok(Zeroizing::new(owner_seed()))),
                 before_sign: Box::new(|| {}),
@@ -1809,6 +1838,7 @@ pub(super) mod tests {
         let Seams {
             load,
             terminal,
+            stdout_terminal,
             read_policy,
             mut read_seed,
             before_sign,
@@ -1820,7 +1850,11 @@ pub(super) mod tests {
             hook,
             buffer,
         } = seams;
-        let _tty = crate::common::tty::tests::test_tty(terminal, terminal);
+        let _tty = crate::common::tty::tests::test_tty_streams(
+            terminal,
+            stdout_terminal.unwrap_or(terminal),
+            terminal,
+        );
         let mut stderr = stderr.unwrap_or_else(|| {
             Box::new(TestStderr {
                 buffer: buffer.clone(),
@@ -2773,7 +2807,7 @@ pub(super) mod tests {
     #[serial]
     async fn protected_counterparty_previews_use_profile_requirements() {
         let recipient = account(7);
-        for signed_body in [false, true] {
+        for (signed_body, pinned) in [(false, false), (true, false), (true, true)] {
             for listed in [false, true] {
                 let raw = rule_body(NAME, "stellar_pay", BOTH_KINDS, if listed { std::slice::from_ref(&recipient) } else { &[] })
                     .replace("chain = \"*\"", "chain = \"stellar:testnet\"")
@@ -2790,7 +2824,12 @@ pub(super) mod tests {
                 let raw = document.to_string();
                 let raw = if signed_body { signed(&raw) } else { raw };
                 let fixture = Fixture::with(|| protected_testnet_profile(NAME), &raw, signed_body);
-                let outcome = drive(&args(&recipient), Seams::new(&fixture)).await;
+                if pinned {
+                    fixture.pin(1, fixture.digest(), owner_public());
+                }
+                let mut seams = Seams::new(&fixture);
+                seams.terminal = signed_body;
+                let outcome = drive(&args(&recipient), seams).await;
                 outcome.succeeded();
                 if !signed_body || listed {
                     let summary = &outcome.data()["spending_summary"];
@@ -2807,10 +2846,18 @@ pub(super) mod tests {
                         Some(serde_json::json!([ENABLE_COMMAND]))
                     } else if listed {
                         None
+                    } else if pinned {
+                        Some(serde_json::json!([APPROVALS_ENDED, RESTART]))
                     } else {
                         Some(serde_json::json!([RESTART]))
                     }
                     .as_ref()
+                );
+                assert_eq!(
+                    outcome
+                        .stderr
+                        .contains(&format!("Next: {APPROVALS_ENDED}\n")),
+                    pinned && !listed
                 );
                 if !listed {
                     assert!(outcome.stderr.contains("unlisted_exhaustion: approval\n"));
@@ -3093,11 +3140,48 @@ pub(super) mod tests {
         assert!(!outcome.stderr.contains(RESTART));
     }
 
+    async fn drive_policy_edit(set_limit: bool, seams: Seams) -> Outcome {
+        if set_limit {
+            drive(&limit_args(NAME, "total", "25").unwrap(), seams).await
+        } else {
+            drive(&args(&account(7)), seams).await
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn draft_answers_repeat_the_preview_only_for_redirected_output() {
+        for set_limit in [false, true] {
+            let raw = body_with_total_budget();
+            let fixture = Fixture::draft(&raw);
+            let terminal = drive_policy_edit(set_limit, Seams::new(&fixture)).await;
+            terminal.succeeded();
+            assert!(terminal.data().get("spending_summary").is_none());
+            let expected = fixture.written_summary(AuthorityStatus::Draft);
+            assert_preview(&terminal.stderr, &expected);
+            let mut full = terminal.data().clone();
+            full["spending_summary"] = serde_json::json!(expected);
+
+            for stderr in [false, true] {
+                std::fs::write(&fixture.path, &raw).unwrap();
+                let mut seams = Seams::new(&fixture);
+                seams.terminal = stderr;
+                seams.stdout_terminal = Some(false);
+                let outcome = drive_policy_edit(set_limit, seams).await;
+                outcome.succeeded();
+                assert_preview(&outcome.stderr, &expected);
+                assert_eq!(outcome.data(), &full);
+            }
+        }
+    }
+
     #[tokio::test]
     #[serial]
     async fn draft_envelope_is_labeled_draft() {
         let fixture = Fixture::draft(&body());
-        let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
+        let mut seams = Seams::new(&fixture);
+        seams.terminal = false;
+        let outcome = drive(&args(&account(7)), seams).await;
         outcome.succeeded();
         assert_eq!(
             outcome.data()["spending_summary"]["authority_status"],
@@ -3825,11 +3909,7 @@ criteria = []
                 Ok(Zeroizing::new(owner_seed()))
             });
             seams.before_sign = Box::new(|| panic!("a changed owner must not reach the signer"));
-            let outcome = if set_limit {
-                drive(&limit_args(NAME, "total", "25").unwrap(), seams).await
-            } else {
-                drive(&args(&account(7)), seams).await
-            };
+            let outcome = drive_policy_edit(set_limit, seams).await;
             outcome.refused(CHANGED_DURING_EDIT);
             assert_eq!(outcome.message(), "enrolled owner: changed during edit");
             assert_eq!(fixture.contents(), before);

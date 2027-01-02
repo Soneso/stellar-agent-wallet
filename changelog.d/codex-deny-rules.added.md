@@ -1,0 +1,1 @@
+- The setup skill has deny rules for the Codex CLI, beside those for Claude Code.

@@ -168,12 +168,12 @@ impl WalletServer {
         let view = snapshot
             .map_err(|error| status_read_error(&error))
             .and_then(|snapshot| {
-                let dir = self.resolve_approval_dir().map_err(|_| {
+                let path = self.approval_store_path(&name).map_err(|_| {
                     stellar_agent_core::error::ApprovalFailure::StoreDirError {
                         detail: "could not determine approval store directory".to_owned(),
                     }
                 })?;
-                snapshot.inspect(&args.approval_id, &dir.join(format!("{name}.toml")))
+                snapshot.inspect(&args.approval_id, &path)
             });
         match view {
             Ok(view) => inspection_result(view),

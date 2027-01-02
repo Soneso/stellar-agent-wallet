@@ -1,0 +1,3 @@
+- On a protected profile, the cards of the approval inbox show the reference from the agent, and the page explains "Reject" and "Block this request".
+- `approve list` and the approval summary of a prepared payment name the paying account.
+- `approve status` also takes `--id`, and `approve` says what to do with a request that was prepared for the former signer.

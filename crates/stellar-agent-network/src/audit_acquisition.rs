@@ -22,6 +22,13 @@ use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_core::profile::loader::ProfileOrigin;
 use stellar_agent_core::profile::schema::Profile;
 
+// The caller decides whether to refuse. A status lookup can still answer.
+const BINDING_CHANGED_WARNING: &str = "value audit: audit binding changed; writer not acquired";
+const KEY_UNAVAILABLE_WARNING: &str =
+    "value audit: audit chain key unavailable; writer not acquired";
+const WRITER_UNAVAILABLE_WARNING: &str =
+    "value audit: audit writer unavailable; writer not acquired";
+
 /// Why a keyed audit writer could not be acquired.
 #[derive(Debug)]
 pub enum KeyedAcquireError {
@@ -51,7 +58,7 @@ impl KeyedAcquireError {
                 tracing::warn!(
                     profile = %profile_name,
                     code = %e.code(),
-                    "value audit: audit binding changed; refusing"
+                    "{BINDING_CHANGED_WARNING}"
                 );
                 e
             }
@@ -59,7 +66,7 @@ impl KeyedAcquireError {
                 tracing::warn!(
                     profile = %profile_name,
                     code = %e.code(),
-                    "value audit: audit chain key unavailable; refusing"
+                    "{KEY_UNAVAILABLE_WARNING}"
                 );
                 audit_chain_key_unavailable(profile_name)
             }
@@ -382,7 +389,7 @@ fn try_keyed(
             tracing::warn!(
                 profile = %profile_name,
                 code = %e.code(),
-                "value audit: audit binding changed; refusing"
+                "{BINDING_CHANGED_WARNING}"
             );
             Err(e)
         }
@@ -390,7 +397,7 @@ fn try_keyed(
             tracing::warn!(
                 profile = %profile_name,
                 code = %e.code(),
-                "value audit: audit chain key unavailable; writer not acquired"
+                "{KEY_UNAVAILABLE_WARNING}"
             );
             Ok(None)
         }
@@ -399,7 +406,7 @@ fn try_keyed(
             tracing::warn!(
                 profile = %profile_name,
                 code = refusal_log_code(&refusal),
-                "value audit: audit writer unavailable; writer not acquired"
+                "{WRITER_UNAVAILABLE_WARNING}"
             );
             Ok(None)
         }
@@ -456,7 +463,7 @@ fn audit_writer_acquisition_error(profile_name: &str, e: &WriterError) -> Wallet
     if matches!(e, WriterError::FileLocked) {
         tracing::debug!(profile = %profile_name, code, "value audit: audit writer locked");
     } else {
-        tracing::warn!(profile = %profile_name, code, "value audit: audit writer unavailable; refusing");
+        tracing::warn!(profile = %profile_name, code, "{WRITER_UNAVAILABLE_WARNING}");
     }
     refusal
 }
@@ -1053,14 +1060,17 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tmp dir");
         let profile = bound_then_repointed("binding-synthesized-changed", dir.path());
-        let Err(err) = for_origin(
-            &profile,
-            "binding-synthesized-changed",
-            ProfileOrigin::Synthesized,
-        ) else {
-            panic!("a changed binding refuses on a synthesized origin");
-        };
-        assert_eq!(err.code(), "audit.log_binding_changed", "{err}");
+        let logs = with_captured_logs(|| {
+            let Err(err) = for_origin(
+                &profile,
+                "binding-synthesized-changed",
+                ProfileOrigin::Synthesized,
+            ) else {
+                panic!("a changed binding refuses on a synthesized origin");
+            };
+            assert_eq!(err.code(), "audit.log_binding_changed", "{err}");
+        });
+        assert!(logs.contains(BINDING_CHANGED_WARNING), "{logs}");
         assert!(!dir.path().join("repointed").exists());
     }
 
@@ -2022,6 +2032,21 @@ mod tests {
                 .expect_err("unminted key refuses");
             assert_eq!(err.code(), "audit.chain_key_unavailable");
         });
+        let binding_logs = with_captured_logs(|| {
+            let error = WalletError::Validation(ValidationError::AuditLogBindingChanged {
+                profile: "log-binding".to_owned(),
+            });
+            let err = KeyedAcquireError::BindingChanged(error).into_wallet_error("log-binding");
+            assert_eq!(err.code(), "audit.log_binding_changed");
+        });
+        assert!(binding_logs.contains("log-binding"), "{binding_logs}");
+        assert!(
+            binding_logs.contains("audit.log_binding_changed"),
+            "{binding_logs}"
+        );
+        for logs in [&mismatch_logs, &key_logs, &binding_logs] {
+            assert!(logs.contains("writer not acquired"), "{logs}");
+        }
         assert!(key_logs.contains("log-unminted"), "{key_logs}");
         assert!(
             !key_logs.contains("secret-log-path")

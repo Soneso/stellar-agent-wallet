@@ -1,0 +1,1 @@
+- The instructions of the MCP server tell the agent to show recipient, amount, asset, and memo of a forwarded invoice and to wait for your yes before it prepares the payment. Before this change, the rule stood only in the skill `stellar-agent-wallet`, and an agent that had not loaded the skill could pay the invoice within your limits without asking you first.

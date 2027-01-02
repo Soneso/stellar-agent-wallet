@@ -26,7 +26,7 @@ use stellar_agent_network::keyring::{
     KeyringTipAnchorStore, check_audit_binding, init_platform_keyring_store,
 };
 
-use crate::commands::approve::{approval_store_dir, approval_store_open_error};
+use crate::commands::approve::{approval_store_open_error, approval_store_path};
 use crate::commands::profile::audit_emit::{absent_key_as_none, load_audit_hmac_key};
 use crate::common::help;
 use crate::common::render;
@@ -61,7 +61,7 @@ pub(super) async fn run(args: &AcknowledgeOutboxLossArgs) -> i32 {
             "profile access refused for audit acknowledge-outbox-loss"
         )?;
         init_platform_keyring_store()?;
-        let approvals = approval_store_dir()?.join(format!("{}.toml", args.profile));
+        let approvals = approval_store_path(&args.profile)?;
         let grants = default_toolset_grants_path(&args.profile)
             .map_err(|e| approval_store_open_error(&e))?;
         acknowledge(args, &profile, &approvals, &grants)

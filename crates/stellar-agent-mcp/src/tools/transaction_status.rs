@@ -76,10 +76,11 @@ impl WalletServer {
             FAILED moved no money but the fee. NOT_FOUND is final only when recovery says \
             NeverApplicable: the transaction can no longer go through. Any other NOT_FOUND and \
             UNKNOWN are open: never send again. null: no hash is known; read operation.state. \
-            operation.approval.state stays pending after the owner approved; \
+            operation.approval.state stays pending after the owner approved. \
             stellar_approval_status says whether they did. \
-            If operation.approval.state is revoked or stellar_approval_status reports rejected, \
-            the owner said no: stop and ask what they want instead. \
+            If operation.approval.state is rejected or revoked, \
+            the owner said no. Stop and ask what they want instead. \
+            Another request needs another business_id. \
             If operation.approval.state is invalidated, nothing was sent: tell the owner, and if \
             they still want the action, prepare it again with another business_id. \
             Whenever operation.state is sending or sent_outcome_unknown, an attempt is open, \
@@ -115,15 +116,22 @@ impl WalletServer {
             Ok(target) => target,
             Err(error) => return Ok(status_error_result(error)),
         };
+        let result = |hash_view| {
+            let inbox = self.approval_store_path(&profile_name).ok();
+            match submission_flow::operation_projection(
+                &self.profile,
+                window,
+                &target,
+                inbox.as_deref(),
+            ) {
+                Ok(operation) => {
+                    success_result(selected_view(&selectors, hash_view, operation.as_ref()))
+                }
+                Err(error) => status_error_result(error),
+            }
+        };
         let Some(tx_hash) = target.tx_hash.as_deref() else {
-            return Ok(
-                match submission_flow::operation_projection(&self.profile, window, &target) {
-                    Ok(operation) => {
-                        success_result(selected_view(&selectors, None, operation.as_ref()))
-                    }
-                    Err(error) => status_error_result(error),
-                },
-            );
+            return Ok(result(None));
         };
         // Checked on each call, because the profile can change after startup.
         let settle = match submission_flow::status_requirements(&self.profile, window, &target) {
@@ -173,16 +181,7 @@ impl WalletServer {
             Ok(outcome) => outcome,
             Err(error) => return Ok(status_error_result(error)),
         };
-        Ok(
-            match submission_flow::operation_projection(&self.profile, window, &target) {
-                Ok(operation) => success_result(selected_view(
-                    &selectors,
-                    Some(status_view(tx_hash, &outcome)),
-                    operation.as_ref(),
-                )),
-                Err(error) => status_error_result(error),
-            },
-        )
+        Ok(result(Some(status_view(tx_hash, &outcome))))
     }
 }
 

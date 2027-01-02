@@ -66,7 +66,7 @@ use stellar_agent_network::{
     SubmitGrant,
 };
 
-use crate::commands::approve::approval_store_dir;
+use crate::commands::approve::approval_store_path;
 use crate::commands::policy_engine::{ProtectedEvaluation, ProtectedPolicy};
 use crate::commands::submission_record::{
     RECONCILE_VERB, error_envelope, policy_denial_envelope, prepare_checked_recorder,
@@ -445,9 +445,7 @@ where
     )
     .map_err(|e| Envelope::<()>::err(&e))?
     .with_ledger(ledger);
-    let store_path = approval_store_dir()
-        .map_err(|e| Envelope::<()>::err(&e))?
-        .join(format!("{name}.toml"));
+    let store_path = approval_store_path(name).map_err(|e| Envelope::<()>::err(&e))?;
     let mut witness: Option<ApprovalWitness> = None;
     let authority = cli_protected_authority(
         &evaluation.decision,

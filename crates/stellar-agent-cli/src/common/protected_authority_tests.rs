@@ -2454,15 +2454,13 @@ fn mcp_server(fixture: &ProtectedWriteFixture) -> stellar_agent_mcp::server::Wal
     .unwrap()
 }
 
-async fn rejected_cli_payment() -> (ProtectedWriteFixture, Value) {
+pub(crate) async fn rejected_cli_payment() -> (ProtectedWriteFixture, Value) {
     use stellar_agent_core::error::{ApprovalFailure, WalletError};
 
     let verb = Verb::Pay;
-    let mut fixture = verb
-        .spec("rejected-cli-pay")
-        .rules(verb.rules())
-        .build()
-        .await;
+    let mut rules = verb.rules();
+    rules.push(crate::commands::tx::status::tests::STATUS_RULE.to_owned());
+    let mut fixture = verb.spec("rejected-cli-pay").rules(rules).build().await;
     let mut args = verb.prepare_args(&fixture);
     // Match the CLI payment's automatic fee selection.
     args.as_object_mut().unwrap().remove("fee");

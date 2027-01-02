@@ -1566,8 +1566,8 @@ with tempfile.TemporaryDirectory() as temporary:
     scratch.mkdir()
     env = {**os.environ, 'PATH': str(tools), 'TMPDIR': str(scratch)}
 
-    def run(arguments, environment=env):
-        return subprocess.run([bash, str(script), *arguments], env=environment,
+    def run(arguments, environment=env, *, umask=-1):
+        return subprocess.run([bash, str(script), *arguments], env=environment, umask=umask,
                               capture_output=True, text=True, check=False)
 
     if case in ('missing', 'file'):
@@ -1676,6 +1676,12 @@ with tempfile.TemporaryDirectory() as temporary:
         assert built.returncode == 0, built
         assert archive.is_file() and setup_archive.is_file(), 'the build left out an archive'
         assert run(['--check'], os.environ).returncode == 0, 'fresh archives rejected'
+        document.chmod(0o644)
+        built = run([], os.environ, umask=0o022)
+        assert built.returncode == 0, built
+        document.chmod(0o664)
+        checked = run(['--check'], os.environ, umask=0o002)
+        assert checked.returncode == 0, checked
         setup_archive.write_bytes(stale)
         checked = run(['--check'], os.environ)
         assert checked.returncode == 1, checked

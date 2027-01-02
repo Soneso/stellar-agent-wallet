@@ -1133,134 +1133,164 @@ fn caller_interval_persists_binding_expiry_after_authenticated_consent() {
     use crate::policy_state::approvals::{ConsentEvidenceDisableGuard, ConsentPayload, ConsentRow};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use stellar_agent_core::approval::{store::PaymentRecoveryContext, witness::verify_approval};
-    let fx = WinnerFixture::new(ApprovedKind::Payment, false);
-    let _unenforced = ConsentEvidenceDisableGuard::new(fx.fixture.name(), ApprovedKind::Payment);
-    PendingApprovalStore::open(fx.fixture.store_path())
-        .unwrap()
-        .remove(&fx.entry.approval_nonce)
-        .unwrap();
-    let (mut inbox, blob) = fx.fixture.consent(&fx.entry);
-    let approved = inbox.get(&fx.entry.approval_nonce).unwrap().clone();
-    let receipt = approved.mainnet_presence.as_ref().unwrap().clone();
-    let attestation: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(blob.unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let policy = fx.fixture.current_policy();
-    let witness = verify_approval(
-        &inbox,
-        &fx.profile,
-        fx.fixture.name(),
-        &fx.entry.approval_nonce,
-        &attestation,
-        &fx.expected,
-        &policy,
-        receipt.verified_at_unix_ms(),
-    )
-    .unwrap();
-    let clock = crate::clock::set_now_ms_for_test(receipt.verified_at_unix_ms());
-    let record = ApprovalStatus::new(&fx.window, &fx.profile)
-        .find_by_operation(fx.handle.id())
-        .unwrap()
-        .unwrap()
-        .record;
-    let consent = ApprovalRecorder::new(&fx.window, &fx.profile, &mut Rows, "consent")
-        .record_consent(
-            record.id,
-            &witness,
-            &ConsentPayload::new(
-                attestation,
-                receipt,
-                fx.entry.process_uid.clone(),
-                ConsentRow::Written,
+    for canonical in [false, true] {
+        let fx = WinnerFixture::new(ApprovedKind::Payment, canonical);
+        let _unenforced =
+            ConsentEvidenceDisableGuard::new(fx.fixture.name(), ApprovedKind::Payment);
+        PendingApprovalStore::open(fx.fixture.store_path())
+            .unwrap()
+            .remove(&fx.entry.approval_nonce)
+            .unwrap();
+        let record = ApprovalStatus::new(&fx.window, &fx.profile)
+            .find_by_operation(fx.handle.id())
+            .unwrap()
+            .unwrap()
+            .record;
+        let intent = match fx.handle.intent() {
+            crate::policy_state::IntentSlot::Canonical { intent, .. } => {
+                Some(serde_json::from_value(intent.clone()).unwrap())
+            }
+            _ => None,
+        };
+        let (mut inbox, blob) = match &intent {
+            Some(intent) => fx.fixture.intent_consent(&fx.entry, intent),
+            None => fx.fixture.consent(&fx.entry),
+        };
+        let approved = inbox.get(&fx.entry.approval_nonce).unwrap().clone();
+        let receipt = approved.mainnet_presence.as_ref().unwrap().clone();
+        let attestation: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(blob.unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let policy = fx.fixture.current_policy();
+        let witness = match &intent {
+            Some(intent) => stellar_agent_core::approval::witness::verify_intent_approval(
+                &inbox,
+                &fx.profile,
+                fx.fixture.name(),
+                &fx.entry.approval_nonce,
+                &attestation,
+                intent,
+                &fx.fixture.decision(record.rule_ttl_ms),
+                &policy,
+                receipt.verified_at_unix_ms(),
             ),
-        )
-        .unwrap()
-        .record;
-    let execution_end = consent.consent.as_ref().unwrap().execution_expires_at_ms;
-    assert!(fx.entry.expires_at_unix_ms < execution_end);
-    inbox.remove(&fx.entry.approval_nonce).unwrap();
-    drop(inbox);
-    let path = fx.fixture.store_path();
-    let producer = ApprovalProducer::acquire(&path, ProducerWait::Once).unwrap();
-    let status = ApprovalStatus::new(&fx.window, &fx.profile);
-    let mut inserted = false;
-    let result: Result<(), WalletError> = producer.reconcile_approval(
-        &status,
-        &fx.handle,
-        &path,
-        || Ok(consent.consent.as_ref().unwrap().consent_at_ms),
-        ApprovalAttempt::Open(Ok(())),
-        Some(&fx.entry.approval_nonce),
-        false,
-        None,
-        Some((&fx.entry, &consent.facts(), &binding())),
-        || PendingApprovalStore::open(path.clone()).map_err(|error| record_error(&error)),
-        |store, _| Ok(store),
-        |_, _| {
-            inserted = true;
-            Ok(())
-        },
-        |error| record_error(&error),
-        |store, _| match validate_approval_winner(
-            store,
+            None => verify_approval(
+                &inbox,
+                &fx.profile,
+                fx.fixture.name(),
+                &fx.entry.approval_nonce,
+                &attestation,
+                &fx.expected,
+                &policy,
+                receipt.verified_at_unix_ms(),
+            ),
+        }
+        .unwrap();
+        let clock = crate::clock::set_now_ms_for_test(receipt.verified_at_unix_ms());
+        let consent = ApprovalRecorder::new(&fx.window, &fx.profile, &mut Rows, "consent")
+            .record_consent(
+                record.id,
+                &witness,
+                &ConsentPayload::new(
+                    attestation,
+                    receipt,
+                    fx.entry.process_uid.clone(),
+                    ConsentRow::Written,
+                ),
+            )
+            .unwrap()
+            .record;
+        let stored_end = consent.consent.as_ref().unwrap().execution_expires_at_ms;
+        assert!(fx.entry.expires_at_unix_ms < stored_end);
+        inbox.remove(&fx.entry.approval_nonce).unwrap();
+        drop(inbox);
+        let path = fx.fixture.store_path();
+        let producer = ApprovalProducer::acquire(&path, ProducerWait::Once).unwrap();
+        let status = ApprovalStatus::new(&fx.window, &fx.profile);
+        let mut inserted = false;
+        let result: Result<(), WalletError> = producer.reconcile_approval(
             &status,
             &fx.handle,
-            fx.expected,
-            &binding(),
+            &path,
+            || Ok(consent.consent.as_ref().unwrap().consent_at_ms),
+            ApprovalAttempt::Open(Ok(())),
+            Some(&fx.entry.approval_nonce),
+            false,
             None,
-            consent.consent.as_ref().unwrap().consent_at_ms,
-        ) {
-            Ok(_) => Ok(()),
-            Err(ApprovalWinnerError::Durable(error)) => Err(error),
-            Err(ApprovalWinnerError::Inbox(error)) => Err(record_error(&error)),
-        },
-    );
-    assert_eq!(result.unwrap_err().code(), "approval.not_found");
-    assert!(
-        !inserted,
-        "a missing payload with authenticated consent cannot be recreated"
-    );
-    let mut inbox = PendingApprovalStore::open(path).unwrap();
-    inbox
-        .bind_payment(
-            PaymentRecoveryContext {
-                profile: fx.fixture.name(),
-                chain: fx.profile.chain_id,
-                requirements: fx.profile.protection_requirements(),
-                policy: &policy,
-                operation: Some((*fx.handle.id().as_bytes(), execution_end + 1000)),
+            Some((&fx.entry, &consent.facts(), &binding())),
+            || PendingApprovalStore::open(path.clone()).map_err(|error| record_error(&error)),
+            |store, _| Ok(store),
+            |_, _| {
+                inserted = true;
+                Ok(())
             },
-            approved,
-            fx.entry.created_at_unix_ms,
-        )
-        .unwrap();
-    drop(inbox);
-    clock.set(fx.entry.expires_at_unix_ms);
-    let before = std::fs::read(fx.fixture.store_path()).unwrap();
-    assert!(
-        fx.validate(fx.entry.expires_at_unix_ms, None).is_ok(),
-        "authenticated execution recovery outlives waiting"
-    );
-    assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
-    assert!(matches!(
-        fx.validate(
-            fx.entry.expires_at_unix_ms,
-            Some((fx.entry.created_at_unix_ms, fx.entry.expires_at_unix_ms))
-        ),
-        Err(ApprovalWinnerError::Inbox(ApprovalError::Expired))
-    ));
-    assert!(
-        matches!(
-            PendingApprovalStore::open(fx.fixture.store_path())
-                .unwrap()
-                .check_payment_recovery(&fx.entry.approval_nonce),
-            Err(ApprovalError::Expired)
-        ),
-        "payment caller expiry remains recorded despite authenticated consent"
-    );
-    assert_ne!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+            |error| record_error(&error),
+            |store, _| match validate_approval_winner(
+                store,
+                &status,
+                &fx.handle,
+                fx.expected,
+                &binding(),
+                None,
+                consent.consent.as_ref().unwrap().consent_at_ms,
+            ) {
+                Ok(_) => Ok(()),
+                Err(ApprovalWinnerError::Durable(error)) => Err(error),
+                Err(ApprovalWinnerError::Inbox(error)) => Err(record_error(&error)),
+            },
+        );
+        assert_eq!(result.unwrap_err().code(), "approval.not_found");
+        assert!(
+            !inserted,
+            "a missing payload with authenticated consent cannot be recreated"
+        );
+        let mut inbox = PendingApprovalStore::open(path).unwrap();
+        inbox
+            .bind_payment(
+                PaymentRecoveryContext {
+                    profile: fx.fixture.name(),
+                    chain: fx.profile.chain_id,
+                    requirements: fx.profile.protection_requirements(),
+                    policy: &policy,
+                    operation: Some((*fx.handle.id().as_bytes(), stored_end + 1000)),
+                },
+                approved,
+                fx.entry.created_at_unix_ms,
+            )
+            .unwrap();
+        drop(inbox);
+        clock.set(fx.entry.expires_at_unix_ms);
+        let before = std::fs::read(fx.fixture.store_path()).unwrap();
+        let winner = fx.validate(fx.entry.expires_at_unix_ms, None);
+        if canonical {
+            winner.unwrap();
+        } else {
+            assert!(matches!(
+                winner,
+                Err(ApprovalWinnerError::Inbox(ApprovalError::Expired))
+            ));
+        }
+        assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+        assert!(matches!(
+            fx.validate(
+                fx.entry.expires_at_unix_ms,
+                Some((fx.entry.created_at_unix_ms, fx.entry.expires_at_unix_ms))
+            ),
+            Err(ApprovalWinnerError::Inbox(ApprovalError::Expired))
+        ));
+        assert!(
+            matches!(
+                PendingApprovalStore::open(fx.fixture.store_path())
+                    .unwrap()
+                    .check_payment_recovery(&fx.entry.approval_nonce),
+                Err(ApprovalError::Expired)
+            ),
+            "payment caller expiry remains recorded despite authenticated consent"
+        );
+        assert_ne!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
+    }
 }
 
 #[test]

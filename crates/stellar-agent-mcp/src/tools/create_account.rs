@@ -413,21 +413,22 @@ impl WalletServer {
                     &approval.request,
                 ),
             ) {
-                Ok(entry) => Some(json!({
-                    "approval_nonce": entry.approval_nonce,
-                    "profile": &profile_name,
-                    "chain_id": self.context.chain_id.caip2_str(),
-                    "expires_at_unix_ms": entry.expires_at_unix_ms,
-                    "reason": entry.reason,
-                    "summary": {
+                Ok(entry) => {
+                    let mut approval = crate::tools::common::approval_fields(
+                        &entry,
+                        &profile_name,
+                        self.context.chain_id.caip2_str(),
+                    );
+                    approval["summary"] = json!({
                         "to": &args.destination,
                         "amount_stroops": starting_balance_stroops.to_string(),
                         "asset": "XLM",
                         "memo": null,
                         "simulated_fee_stroops": total_fee_stroops.to_string(),
                         "simulated_seq_num": source_sequence.saturating_add(1),
-                    }
-                })),
+                    });
+                    Some(approval)
+                }
                 Err(error) => return error.into_result(),
             }
         } else {

@@ -775,7 +775,7 @@ pub(super) fn stale_envelope_result() -> rmcp::model::CallToolResult {
     business_error_result(
         "simulation.divergence",
         format!(
-            "this call sent nothing, because its values or the account no longer match the prepared transaction. {CHECK_EARLIER_COMMIT} Otherwise commit with the values of the preparation, or prepare again when the account has changed since"
+            "this call sent nothing, because its values or the account no longer match the prepared transaction. {CHECK_EARLIER_COMMIT} Otherwise commit with the values of the preparation, or prepare again when the account has changed since. A new preparation can ask for a new approval"
         ),
     )
 }
@@ -938,7 +938,7 @@ pub(super) mod bounds_test_support {
             if code == "simulation.divergence" {
                 assert_eq!(
                     message,
-                    "this call sent nothing, because its values or the account no longer match the prepared transaction. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise commit with the values of the preparation, or prepare again when the account has changed since"
+                    "this call sent nothing, because its values or the account no longer match the prepared transaction. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise commit with the values of the preparation, or prepare again when the account has changed since. A new preparation can ask for a new approval"
                 );
             }
             if let Some(label) = label {
@@ -2122,6 +2122,22 @@ pub(super) fn approval_required_message(
          then repeat the call with {sends}",
         stellar_agent_core::approval::approve_hint(approval_nonce, profile_name)
     )
+}
+
+/// The expiry here belongs to the approval request. The simulation has its own deadline.
+pub(super) fn approval_fields(
+    entry: &stellar_agent_core::approval::PendingApproval,
+    profile: &str,
+    chain_id: &str,
+) -> Value {
+    serde_json::json!({
+        "approval_nonce": entry.approval_nonce,
+        "profile": profile,
+        "chain_id": chain_id,
+        "expires_at_unix_ms": entry.expires_at_unix_ms,
+        "expires_at_utc": stellar_agent_core::timefmt::unix_ms_to_rfc3339(entry.expires_at_unix_ms),
+        "reason": entry.reason,
+    })
 }
 
 pub(super) fn approval_instructions(approval_nonce: &str, profile_name: &str) -> String {
@@ -3880,7 +3896,7 @@ fn nonce_verification_error_result(
             err.wire_code(),
             nonce_retry_message(
                 tool_name,
-                "the nonce has expired or does not fit this commit.",
+                "the nonce has expired, does not fit this commit, or was prepared before this server started.",
                 "Otherwise prepare again for a new nonce",
             ),
         ),
@@ -4224,12 +4240,9 @@ pub(super) async fn verify_attestation_subject_gate(
         })
         .transpose()?;
 
-    let approvals_dir = server.resolve_approval_dir().map_err(|e| {
-        tracing::debug!(tool = tool_name, "approval dir resolution failed");
-        tracing::trace!(error = %e, tool = tool_name, "approval dir resolution failure detail");
-        approval_required_indistinguishable(&profile_name, SENDS_NONCE)
-    })?;
-    let store_path = approvals_dir.join(format!("{profile_name}.toml"));
+    let store_path = server
+        .approval_store_path(&profile_name)
+        .map_err(|_| approval_required_indistinguishable(&profile_name, SENDS_NONCE))?;
     let store = open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
         .map_err(|e| {
             tracing::debug!(tool = tool_name, "approval store open failed");
@@ -4678,9 +4691,8 @@ pub(crate) fn durable_proof_witness(
 /// refuse on its own.
 fn live_rejection(server: &WalletServer, nonce: &str) -> Option<rmcp::model::CallToolResult> {
     let path = server
-        .resolve_approval_dir()
-        .ok()?
-        .join(format!("{}.toml", server.profile_name_for_approval()));
+        .approval_store_path(&server.profile_name_for_approval())
+        .ok()?;
     let now = stellar_agent_network::clock::now_ms().ok()?;
     stellar_agent_core::approval::inspection::read_live_rejection(&path, nonce, now)
         .map(|_| approval_rejected_error(None))
@@ -7539,7 +7551,7 @@ pub(crate) mod tests {
     }
 
     /// Queue lookup and nonce verification must give the same refusal.
-    pub(in crate::tools) const EXPIRED_NONCE_MESSAGE: &str = "the nonce has expired or does not fit this commit. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise prepare again for a new nonce";
+    pub(in crate::tools) const EXPIRED_NONCE_MESSAGE: &str = "the nonce has expired, does not fit this commit, or was prepared before this server started. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise prepare again for a new nonce";
 
     #[test]
     fn nonce_expired_and_hmac_mismatch_have_identical_wire_message() {
@@ -10548,7 +10560,10 @@ pub(crate) mod tests {
         assert_eq!(requests.len(), 1, "{requests:?}");
         assert!(
             message.contains(&requests[0].approval_nonce)
-                && message.contains(&format!("{} unix ms", requests[0].expires_at_unix_ms)),
+                && message.contains(&format!(
+                    "opt-in expires at {}",
+                    stellar_agent_core::timefmt::unix_ms_to_rfc3339(requests[0].expires_at_unix_ms)
+                )),
             "{message}"
         );
         inbox.get(&requests[0].approval_nonce).unwrap().clone()

@@ -316,10 +316,20 @@ impl WireApproval {
         op.id == self.operation_id && op.approval_record_id == Some(self.id)
     }
 
+    /// The exclusive end of the authority granted by consent, or `None` without consent.
+    /// An envelope approval also ends at its signed waiting deadline.
+    #[must_use]
+    pub fn execution_end(&self) -> Option<u64> {
+        let end = self.consent.as_ref()?.execution_expires_at_ms;
+        Some(if self.subject_kind == SubjectKind::EnvelopeText {
+            end.min(self.waiting_expires_at_ms)
+        } else {
+            end
+        })
+    }
+
     pub(super) fn expiry(&self) -> u64 {
-        self.consent
-            .as_ref()
-            .map_or(self.waiting_expires_at_ms, |c| c.execution_expires_at_ms)
+        self.execution_end().unwrap_or(self.waiting_expires_at_ms)
     }
 
     pub(super) fn view(
@@ -359,7 +369,8 @@ pub struct ApprovalView {
     pub record: WireApproval,
     /// The agent's reference from the linked operation in the same authenticated image.
     pub business_id: Option<super::operations::BusinessId>,
-    /// Whether the waiting window ended or, after consent, the execution window.
+    /// Without consent, whether the waiting deadline is reached.
+    /// With consent, this uses [`WireApproval::execution_end`] instead.
     pub expired: bool,
 }
 
@@ -625,12 +636,14 @@ impl WindowSection for Approvals {
                         .find(|op| op.id == record.operation_id)
                         .map(|op| op.closed_at_ms)
                 });
-            if let Some(consent) = &mut record.consent
-                && (terminal.is_some() || now >= consent.execution_expires_at_ms)
-            {
-                consent.payload = None;
+            // Retention covers both stored windows even when the signed envelope ends sooner.
+            let mut windows_end = record.waiting_expires_at_ms;
+            if let Some(consent) = &mut record.consent {
+                windows_end = windows_end.max(consent.execution_expires_at_ms);
+                if terminal.is_some() || now >= consent.execution_expires_at_ms {
+                    consent.payload = None;
+                }
             }
-            let windows_end = record.waiting_expires_at_ms.max(record.expiry());
             if record.closed_at_ms.is_none() {
                 record.closed_at_ms =
                     terminal.or_else(|| (now >= windows_end).then_some(windows_end));
@@ -1869,8 +1882,8 @@ impl<'a> ApprovalStatus<'a> {
         self.inbox_states(&mut [])
     }
 
-    /// Reads the durable states and marks the displayed entries from the same
-    /// image. Only the views carry invalidations, never the states used for collection.
+    /// Reads durable states and agent references from the same snapshot.
+    /// Only the displayed views carry references and invalidations. Collection uses the states.
     ///
     /// # Errors
     ///
@@ -1883,11 +1896,11 @@ impl<'a> ApprovalStatus<'a> {
         let Some(wire) = self.store.read_for_inspection(self.profile)? else {
             return Ok(Default::default());
         };
-        let mut displayed: std::collections::HashMap<_, _> = views
-            .iter_mut()
-            .filter(|view| !view.is_tombstone())
-            .map(|view| (view.approval_nonce.clone(), view))
-            .collect();
+        // The store uses the first entry for a nonce, even when it is a tombstone.
+        let mut displayed = std::collections::HashMap::new();
+        for view in views {
+            displayed.entry(view.approval_nonce.clone()).or_insert(view);
+        }
         let check = status::InvalidationCheck::new(self.profile);
         let now = std::cell::LazyCell::new(|| now_ms().ok());
         let mut states = std::collections::BTreeMap::new();
@@ -1898,12 +1911,25 @@ impl<'a> ApprovalStatus<'a> {
                 record.state
             };
             states.insert(record.nonce.clone(), state);
-            if let Some(view) = displayed.remove(&record.nonce) {
+            if let Some(view) = displayed
+                .remove(&record.nonce)
+                .filter(|view| !view.is_tombstone())
+            {
                 view.revoked = state == ApprovalState::Revoked;
-                view.invalidated_reason = super::operations::records(&wire)
+                let operation = super::operations::records(&wire)
                     .iter()
-                    .find(|op| record.linked_to(op))
-                    .and_then(|op| check.reason(record, op, (*now)?));
+                    .find(|op| record.linked_to(op));
+                view.agent_reference = operation
+                    .and_then(|op| op.business_id.as_ref())
+                    .map(|id| id.as_str().to_owned());
+                view.invalidated_reason =
+                    operation.and_then(|op| check.reason(record, op, (*now)?));
+                view.execution_expires_at_ms =
+                    if state == ApprovalState::Pending && view.invalidated_reason.is_none() {
+                        record.execution_end()
+                    } else {
+                        None
+                    };
             }
         }
         Ok(states)
@@ -2197,26 +2223,14 @@ pub(super) fn keeps_waiting(
     })
 }
 
-/// [`cap_of`] for the approval `nonce`.
+/// [`WireApproval::execution_end`] for the approval `nonce`.
 pub(super) fn record_cap(section: &Option<ApprovalsSection>, nonce: &str) -> Option<u64> {
-    cap_of(
-        section
-            .as_ref()?
-            .records
-            .iter()
-            .find(|r| r.nonce == nonce)?,
-    )
-}
-
-/// The end of the authority `record` grants, exclusive. `None` without consent. An
-/// envelope approval also ends with its signed waiting expiry.
-fn cap_of(record: &WireApproval) -> Option<u64> {
-    let end = record.consent.as_ref()?.execution_expires_at_ms;
-    Some(if record.subject_kind == SubjectKind::EnvelopeText {
-        end.min(record.waiting_expires_at_ms)
-    } else {
-        end
-    })
+    section
+        .as_ref()?
+        .records
+        .iter()
+        .find(|r| r.nonce == nonce)?
+        .execution_end()
 }
 
 /// The end of the authority a continuation has under the approval `nonce`.
@@ -2236,7 +2250,7 @@ pub(super) fn continuation_cap(
         return Err(refuse(CheckedPrecondition::ApprovalRevoked));
     }
     check_origin(wire, record, profile)?;
-    Ok(cap_of(record))
+    Ok(record.execution_end())
 }
 
 /// Authorizations link by nonce and operations by record ID.
@@ -2280,7 +2294,7 @@ pub(super) fn check_record(
             CheckedPrecondition::ApprovalExpired
         }));
     };
-    let cap = cap_of(record);
+    let cap = record.execution_end();
     if consent.payload.is_none() || now < consent.consent_at_ms || cap.is_some_and(|end| now >= end)
     {
         return Err(refuse(CheckedPrecondition::ApprovalExpired));
@@ -2696,6 +2710,17 @@ pub(in crate::policy_state) mod tests {
             self.recorder()
                 .open_pending(operation, &facts, PolicyDecision::RequireApproval)
                 .unwrap()
+        }
+
+        /// Reissues the fixture proof near the waiting deadline before committing consent.
+        pub(super) fn late_consent(&mut self) -> Consent {
+            let (now, _wall) =
+                stellar_agent_core::approval::protected_fixtures::late_consent_clock(&self.entry);
+            self.clock.set(now);
+            (self.witness, self.payload) = proof(&self.fixture, &self.entry, "late.toml");
+            let consent = self.consent().record.consent.unwrap();
+            assert_eq!(consent.consent_at_ms, now);
+            consent
         }
 
         pub(in crate::policy_state) fn consent(&mut self) -> ApprovalView {
@@ -4433,8 +4458,19 @@ pub(in crate::policy_state) mod tests {
     #[serial(clock)]
     #[serial]
     fn retention_keeps_live_records_and_evicts_the_oldest_closed() {
-        let mut fx = Fx::new(300_000);
+        let mut fx = Fx::x402(300_000);
         let template = fx.open().record;
+        let consent = fx.consent().record.consent.unwrap();
+        let mut retained = fx.wire();
+        assert!(template.waiting_expires_at_ms < consent.execution_expires_at_ms);
+        Approvals::prune(&mut retained, template.waiting_expires_at_ms);
+        assert_eq!(records(&retained)[0].closed_at_ms, None);
+        assert_eq!(records(&retained)[0].consent.as_ref(), Some(&consent));
+        Approvals::prune(&mut retained, consent.execution_expires_at_ms);
+        let closed = &records(&retained)[0];
+        assert_eq!(closed.closed_at_ms, Some(consent.execution_expires_at_ms));
+        assert!(closed.consent.as_ref().unwrap().payload.is_none());
+
         let now = template.waiting_expires_at_ms + 10;
         let mut wire = fx.wire();
         let section = wire.approvals.as_mut().unwrap();

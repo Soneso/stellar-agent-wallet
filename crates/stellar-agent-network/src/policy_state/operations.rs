@@ -6314,6 +6314,7 @@ enum StatusBackend<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct OperationStatus<'a> {
     backend: StatusBackend<'a>,
+    inbox: Option<&'a std::path::Path>,
     profile: &'a Profile,
 }
 
@@ -7304,8 +7305,16 @@ impl<'a> OperationStatus<'a> {
     pub fn new(store: &'a PersistedWindowStore, profile: &'a Profile) -> Self {
         Self {
             backend: StatusBackend::Persisted(store),
+            inbox: None,
             profile,
         }
+    }
+
+    /// Includes live inbox rejections in the approval view. They cannot grant consent.
+    #[must_use]
+    pub(crate) fn with_inbox(mut self, inbox: Option<&'a std::path::Path>) -> Self {
+        self.inbox = inbox;
+        self
     }
 
     /// A status reader for `profile`'s process-local ephemeral operations.
@@ -7320,6 +7329,7 @@ impl<'a> OperationStatus<'a> {
         store.check_profile(profile)?;
         Ok(Self {
             backend: StatusBackend::Ephemeral(store),
+            inbox: None,
             profile,
         })
     }
