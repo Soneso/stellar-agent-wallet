@@ -811,13 +811,17 @@ fn build_failure_next_step(
         )),
         // The start only warns about a missing keyring backend, so a profile
         // with policy rules fails here.
-        E::OwnerKeyringEntryUnreadable { .. } => Some(
-            "no usable keyring backend is configured for this process; set \
-             STELLAR_AGENT_KEYRING_BACKEND=headless-dpapi (Windows) or \
-             =headless-env with STELLAR_AGENT_HEADLESS_KEYRING_KEY (any platform), \
-             or run from an interactive desktop session"
-                .to_owned(),
-        ),
+        E::OwnerKeyringEntryUnreadable { .. } => {
+            let mut step =
+                "start the server in a desktop session with an unlocked keyring".to_owned();
+            if !protected {
+                step.push_str(
+                    "; a testnet wallet without a desktop can use STELLAR_AGENT_KEYRING_BACKEND=headless-env \
+                     with STELLAR_AGENT_HEADLESS_KEYRING_KEY, or headless-dpapi on Windows",
+                );
+            }
+            Some(step)
+        }
         E::OwnerKeyOlderForm { profile } => Some(format!(
             "re-enrol the owner public key with `{} --force`",
             enroll_owner_key_command(profile)
@@ -880,6 +884,28 @@ mod tests {
                 ProcessFlag::NoNewPrivileges => Err(2),
             }),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn unreadable_owner_entry_offers_headless_only_for_standard_profiles() {
+        let err = BuildRegistryError::OwnerKeyringEntryUnreadable {
+            profile: "alice".to_owned(),
+            detail: "store unavailable".to_owned(),
+        };
+        let desktop = "start the server in a desktop session with an unlocked keyring";
+        assert_eq!(
+            build_failure_next_step(&err, "alice", true).as_deref(),
+            Some(desktop)
+        );
+        assert_eq!(
+            build_failure_next_step(&err, "alice", false),
+            Some(format!(
+                "{desktop}; a testnet wallet without a desktop can use {}=headless-env \
+                 with {}, or headless-dpapi on Windows",
+                stellar_agent_headless_keyring::BACKEND_ENV_VAR,
+                stellar_agent_headless_keyring::ENV_KEY_VAR,
+            ))
         );
     }
 

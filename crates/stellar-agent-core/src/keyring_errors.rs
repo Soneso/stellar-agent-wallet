@@ -10,6 +10,9 @@
 
 use crate::error::{AuthError, KeyringMissingCause, WalletError};
 
+/// Desktop session setting that lets the Linux wallet reach Secret Service.
+pub const LINUX_SESSION_BUS_HINT: &str = "On Linux, check that the agent program passes DBUS_SESSION_BUS_ADDRESS from your desktop session on to the wallet";
+
 /// The credential operation that failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KeyringOperation {
@@ -121,7 +124,14 @@ pub fn classify_keyring_operation_error(
         Error::PlatformFailure(inner) => os_cause("credential store operation failed", inner),
         Error::NoStorageAccess(inner) => os_cause("credential store access denied", inner),
         Error::NoEntry => "no matching credential".to_owned(),
-        Error::NoDefaultStore => "no default credential store is configured".to_owned(),
+        Error::NoDefaultStore => {
+            let cause = "this process opened no keyring when it started";
+            if cfg!(target_os = "linux") {
+                format!("{cause}. {LINUX_SESSION_BUS_HINT}")
+            } else {
+                cause.to_owned()
+            }
+        }
         Error::BadEncoding(_) => "stored password is not valid UTF-8".to_owned(),
         Error::BadDataFormat(_, _) => "stored value could not be decoded".to_owned(),
         Error::BadStoreFormat(_) => "credential store is not readable".to_owned(),
@@ -174,6 +184,14 @@ mod tests {
     use keyring_core::{Entry, Error};
     use serial_test::serial;
     use std::sync::Arc;
+
+    // Only Linux adds the desktop session check to a failed operation.
+    const NO_STORE_CAUSE: &str = if cfg!(target_os = "linux") {
+        "this process opened no keyring when it started. On Linux, check that the agent program \
+         passes DBUS_SESSION_BUS_ADDRESS from your desktop session on to the wallet"
+    } else {
+        "this process opened no keyring when it started"
+    };
 
     const ACCOUNT: &str = "account-sentinel-never-render";
     const SECRET: &str = "secret-sentinel-never-render";
@@ -326,11 +344,7 @@ mod tests {
                 "credential store access denied",
             ),
             ("no_entry", || Error::NoEntry, "no matching credential"),
-            (
-                "no_default_store",
-                || Error::NoDefaultStore,
-                "no default credential store is configured",
-            ),
+            ("no_default_store", || Error::NoDefaultStore, NO_STORE_CAUSE),
             (
                 "bad_encoding",
                 || Error::BadEncoding([hostile_text().as_bytes(), RAW].concat()),
@@ -534,7 +548,7 @@ mod tests {
         assert_eq!(classified.code(), "auth.keyring_platform_error");
         assert_eq!(
             classified.message(),
-            "keyring operation failed: construct no default store: no default credential store is configured"
+            format!("keyring operation failed: construct no default store: {NO_STORE_CAUSE}")
         );
     }
 
