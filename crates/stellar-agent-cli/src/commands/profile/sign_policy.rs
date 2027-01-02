@@ -421,9 +421,10 @@ pub(super) async fn confirm_and_sign(
         check_owner_seed_presence(previous)
             .map_err(|error| refuse(OwnerSignError::PreviousSeed(error)))?;
     }
-    show_rules(preview, recheck, pinned_owner, &mut signing)?;
+    let mut header = show_rules(preview, recheck, pinned_owner, &mut signing)?;
     if !signing.yes {
-        write_preview_text(preview.out, CONFIRM_PROMPT).map_err(raw_refusal)?;
+        header.push_str(CONFIRM_PROMPT);
+        write_preview_text(preview.out, &header).map_err(raw_refusal)?;
         let answer = match read_line("sign-policy-confirmation").await {
             Ok(answer) => answer,
             Err(error) => {
@@ -488,7 +489,7 @@ fn show_rules(
     recheck: &Recheck<'_>,
     pinned: Option<[u8; 32]>,
     signing: &mut Signing<'_>,
-) -> Result<(), Envelope<()>> {
+) -> Result<String, Envelope<()>> {
     let start = recheck.start;
     let enrolled = recheck.enrolled;
     let summary = summarize_for_profile(
@@ -524,11 +525,8 @@ fn show_rules(
         signing.warnings.push(TOTAL_RESTART.to_owned());
     }
     details.extend_from_slice(&signing.warnings);
-    write_preview_text(
-        preview.out,
-        &render::preview_lines(&lines, render::escape_for_terminal),
-    )
-    .map_err(raw_refusal)?;
+    let header = render::preview_lines(&lines, render::escape_for_terminal);
+    write_preview_text(preview.out, &header).map_err(raw_refusal)?;
     let tail = render::preview_lines(&details, render::signing_detail_for_terminal);
     lines.extend(details);
     let mut fields = vec![("signing_details", lines.into())];
@@ -538,7 +536,8 @@ fn show_rules(
     preview
         .show_with(Some(&summary), None, &fields, OutputFormat::Table)
         .map_err(raw_refusal)?;
-    write_preview_text(preview.out, &tail).map_err(raw_refusal)
+    write_preview_text(preview.out, &tail).map_err(raw_refusal)?;
+    Ok(header)
 }
 
 /// Advances the pin to the signed policy and replaces the file, in the order
@@ -1269,6 +1268,9 @@ pub(super) mod tests {
 
     const PROFILE_NAME: &str = "sign-policy-test";
 
+    // The header, summary, details, and question each take one write.
+    const PREVIEW_WRITES: usize = 4;
+
     /// Both commands show the same answer immediately after the question.
     pub(in crate::commands::profile) const CANCELED_END: &str =
         "Sign these rules? Type yes: Nothing was signed. The file is unchanged.\n";
@@ -1614,11 +1616,18 @@ pub(super) mod tests {
         .await
     }
 
+    fn expected_header(network: &str, path: &std::path::Path) -> String {
+        format!(
+            "Profile: {PROFILE_NAME}\nNetwork: {network}\nFile: {}\n",
+            render::escape_for_terminal(&path.display().to_string())
+        )
+    }
+
     #[tokio::test]
     #[serial]
     async fn preview_and_question_precede_both_owner_seeds() {
         let _tty = test_tty(true, true);
-        for rotate in [false, true] {
+        for (rotate, yes) in [(false, false), (true, false), (false, true)] {
             let fixture = Fixture::with(
                 || profile_for(PROFILE_NAME),
                 &policy_body(PROFILE_NAME),
@@ -1627,7 +1636,8 @@ pub(super) mod tests {
             let var = unique_var("CONFIRM");
             let _key = EnvGuard::set(var.clone(), &owner_seed());
             let mut arguments = args(&fixture.path, &var);
-            arguments.yes = false;
+            arguments.yes = yes;
+            let header = expected_header("stellar:testnet", &fixture.path);
             let new_var = unique_var("NEXT\x1b");
             let _new = EnvGuard::set(new_var.clone(), &seed_material([42; 32]).0);
             if rotate {
@@ -1636,7 +1646,7 @@ pub(super) mod tests {
             }
             let mut stderr = TestStderr::default();
             let buffer = stderr.buffer.clone();
-            let _trap = SecretTrapGuard::arm();
+            let trap = (!yes).then(SecretTrapGuard::arm);
             render::take_rendered_for_test();
             let status = run_with_dependencies(
                 &arguments,
@@ -1644,6 +1654,7 @@ pub(super) mod tests {
                 || Ok(()),
                 &mut stderr,
                 async |_| {
+                    assert!(!yes);
                     let preview = buffer.text();
                     assert!(preview.contains("Spending summary"));
                     for expected in [
@@ -1656,14 +1667,19 @@ pub(super) mod tests {
                         preview.contains("new owner: known only after the key is read"),
                         rotate
                     );
-                    assert!(preview.ends_with("Sign these rules? Type yes: "));
-                    drop(_trap);
+                    assert!(preview.ends_with(&format!("{header}{CONFIRM_PROMPT}")));
+                    drop(trap);
                     Ok(Some("yes\r\n".into()))
                 },
             )
             .await;
             let output = render::take_rendered_for_test().remove(0);
             assert_eq!(status, 0, "{output}");
+            let text = buffer.text();
+            assert!(text.starts_with(&header));
+            if yes {
+                assert_eq!(text.matches(&header).count(), 1);
+            }
             let steps = &output["data"]["next_steps"];
             if rotate {
                 let address = seed_material([42; 32]).2;
@@ -1704,8 +1720,8 @@ pub(super) mod tests {
         let mut arguments = args(&fixture.path, PREVIEW_VAR);
         arguments.profile = Some("operator".into());
         arguments.yes = false;
-        // The header, summary, details, and question each take one write.
-        const NOTICE_WRITE: usize = 5;
+        // The cancellation notice follows the question.
+        const NOTICE_WRITE: usize = PREVIEW_WRITES + 1;
         for (answer, fail_from) in [
             (Ok(Some("no")), None),
             (Ok(Some("no")), Some(NOTICE_WRITE)),
@@ -1866,23 +1882,30 @@ pub(super) mod tests {
     async fn unwritable_signing_preview_stops_before_the_seed() {
         let _key = EnvGuard::set(PREVIEW_VAR.into(), DUMMY_SEED);
         let _trap = SecretTrapGuard::arm();
+        let _tty = test_tty(true, true);
         let body = policy_body(PROFILE_NAME);
         let fixture = Fixture::with(|| profile_for(PROFILE_NAME), &body, true);
-        render::take_rendered_for_test();
-        let status = run_with_dependencies(
-            &args(&fixture.path, PREVIEW_VAR),
-            |_| Ok(fixture.profile.clone()),
-            || Ok(()),
-            &mut render::FailingWriter::Write,
-            async |_| panic!("unexpected question"),
-        )
-        .await;
-        assert_eq!(status, 1);
-        assert_eq!(
-            render::take_rendered_for_test()[0]["error"]["code"],
-            "profile.spending_preview_unwritable"
-        );
-        assert_eq!(fixture.contents(), body);
+        let mut arguments = args(&fixture.path, PREVIEW_VAR);
+        arguments.yes = false;
+        for fail_from in 1..=PREVIEW_WRITES {
+            let mut stderr = TestStderr::default();
+            stderr.fail_from = Some(fail_from);
+            render::take_rendered_for_test();
+            let status = run_with_dependencies(
+                &arguments,
+                |_| Ok(fixture.profile.clone()),
+                || Ok(()),
+                &mut stderr,
+                async |_| panic!("unexpected question after write {fail_from} failed"),
+            )
+            .await;
+            assert_eq!(status, 1);
+            assert_eq!(
+                render::take_rendered_for_test()[0]["error"]["code"],
+                "profile.spending_preview_unwritable"
+            );
+            assert_eq!(fixture.contents(), body);
+        }
     }
 
     #[tokio::test]
@@ -2354,12 +2377,14 @@ pub(super) mod tests {
             "stellar_pay",
             "memo_binding",
             "123456",
-            r"file\u{202e}.toml",
             &format!("enrolled owner: {}", owner_key_fingerprint(&owner_public())),
             &format!("pinned owner: {}", owner_key_fingerprint(&other)),
         ] {
             assert!(text.contains(expected), "missing {expected} in {text}");
         }
+        let header = expected_header("stellar:testnet", &path);
+        assert!(text.ends_with(&format!("{header}{CANCELED_END}")));
+        assert!(header.contains(r"file\u{202e}.toml"));
         assert!(!text.contains('\u{202e}'));
         assert!(!text.contains("known only after"));
     }
@@ -4601,7 +4626,8 @@ pub(super) mod tests {
         assert!(warning.contains("v2"));
         let text = String::from_utf8(stderr).unwrap();
         assert_eq!(text.matches(warning).count(), 1);
-        assert!(text.ends_with(&format!("{warning}\n{CONFIRM_PROMPT}")));
+        let header = expected_header("stellar:mainnet", &path);
+        assert!(text.ends_with(&format!("{warning}\n{header}{CONFIRM_PROMPT}")));
         assert!(output[0]["data"].get("sequence").is_none());
     }
     /// A pin that cannot be read refuses with its state code and the rendered
