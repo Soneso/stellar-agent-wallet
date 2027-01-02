@@ -96,12 +96,13 @@ DONE=0
 trap 'rc=$?; rm -rf "$TMP"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 
 # Writes the skill $1 as the archive $2, from a copy that it stages in the folder
-# $3. The fixed file times, the C-locale order, and zip -X make equal sources
-# give equal bytes, which --check compares with the committed archive.
+# $3. Fixed file modes and times, C-locale order, and zip -X make equal
+# sources give equal bytes, which --check compares with the committed archive.
 build_archive() {
   local skill=$1 output=$2 stage=$3
   mkdir -p "$stage/$skill"
   cp -R "$ROOT/skills/$skill/." "$stage/$skill/"
+  find "$stage/$skill" -type f -exec chmod 0644 {} +
   find "$stage/$skill" -exec touch -t 198001010000 {} +
   (
     cd "$stage"
