@@ -226,9 +226,9 @@ can spend all its play money.
 
 Ask the owner whether you may add deny rules to the settings of the agent program. Otherwise a
 later instruction from a web page could make you approve a payment or lift a stop. For Claude
-Code, [deny-rules.md](references/deny-rules.md) has the list and its place. From then on, the
-owner runs every denied command in their own terminal, also when it only shows or checks
-something.
+Code and the Codex CLI, [deny-rules.md](references/deny-rules.md) has the list and its place. From
+then on, the owner runs every denied command in their own terminal, also when it only shows or
+checks something.
 
 For another agent program, deny the same commands in its own way. Leave
 `stellar-agent profile halt` allowed, so that you can always stop.
