@@ -379,15 +379,9 @@ async fn fetch_contract_spec_invalid_contract_strkey_returns_error() {
 #[tokio::test]
 async fn fetch_contract_spec_server_down_reason_is_redacted() {
     let contract = contract(11);
-    // Bind to an ephemeral port and immediately drop the listener so the port
-    // is closed before the fetch.
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind to ephemeral port");
-        listener.local_addr().expect("local_addr").port()
-    };
-    let url = format!("http://admin:s3cr3t@127.0.0.1:{port}/private-path?key=SECRET");
+    let url = "http://admin:s3cr3t@127.0.0.1:1/private-path?key=SECRET";
 
-    let reason = expect_rpc_failure(fetch_contract_spec(&client(&url), &contract).await);
+    let reason = expect_rpc_failure(fetch_contract_spec(&client(url), &contract).await);
 
     assert!(
         !reason.to_ascii_lowercase().contains("http://"),
