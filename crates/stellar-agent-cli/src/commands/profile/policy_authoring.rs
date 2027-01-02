@@ -276,8 +276,25 @@ pub(super) fn pin_read_failure(name: &str, error: PolicyError) -> Failure {
 /// A signature changes the digest that keys the total budget.
 pub(super) const TOTAL_RESTART: &str = "The total budget of these rules starts again at zero.";
 
+/// Canonical intents bind the old policy digest. Other requests can survive a pin advance.
+pub(super) const APPROVALS_ENDED: &str = "Approval requests that were still waiting have ended, except for x402 payments and clawback opt-ins. A payment that you still want needs a new request with a new business ID.";
+
 /// Running services load the signed rules at startup.
 pub(super) const RESTART: &str = "Restart the agent program and, if used, the approval page.";
+
+/// A separate file can advance the pin before the owner installs it.
+pub(super) fn publication_steps(
+    approvals_ended: bool,
+    installed: bool,
+) -> impl Iterator<Item = String> {
+    [
+        approvals_ended.then_some(APPROVALS_ENDED),
+        installed.then_some(RESTART),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::to_owned)
+}
 
 /// Commands validate their arguments before the first profile read.
 pub(super) trait EditCommand {
@@ -704,11 +721,11 @@ where
             Ok(rendered) => rendered,
             Err((code, message)) => return refuse(code, message, shown),
         };
-        if let Err(refusal) =
-            recheck.publish(&load_profile, &mut read_policy, write_policy, &rendered)
-        {
-            return render_refusal(refusal, shown);
-        }
+        let pin_advanced =
+            match recheck.publish(&load_profile, &mut read_policy, write_policy, &rendered) {
+                Ok(advanced) => advanced,
+                Err(refusal) => return render_refusal(refusal, shown),
+            };
         drop(guard);
         tracing::info!(
             "{} the signed policy of profile '{}'",
@@ -722,6 +739,7 @@ where
             edited,
             None,
             Some(Publication {
+                pin_advanced,
                 sequence: first.sequence,
                 digest: stellar_agent_core::hex::encode(&body_digest),
             }),
@@ -1148,7 +1166,7 @@ impl Recheck<'_> {
         read_policy: &mut impl FnMut(&Path) -> io::Result<String>,
         write_policy: impl FnOnce(&Path, &str) -> io::Result<()>,
         rendered: &str,
-    ) -> Result<(), Envelope<()>> {
+    ) -> Result<bool, Envelope<()>> {
         let start = self.start;
         self.recheck_owner(load_profile)?;
         let window = start.window_path.as_path();
@@ -1197,7 +1215,7 @@ impl Recheck<'_> {
             ))
         })?;
         drop(lock);
-        Ok(())
+        Ok(pin_advanced)
     }
 }
 
@@ -1257,6 +1275,7 @@ fn draft_next_steps(start: &Start) -> Vec<String> {
 }
 
 struct Publication {
+    pin_advanced: bool,
     sequence: Option<i64>,
     digest: String,
 }
@@ -1286,7 +1305,13 @@ fn finish(
         next_steps: if draft {
             Some(draft_next_steps(start))
         } else {
-            publication.map(|_| vec![RESTART.to_owned()])
+            publication.map(|p| {
+                publication_steps(
+                    p.pin_advanced && start.profile.protection_requirements().is_protected(),
+                    true,
+                )
+                .collect()
+            })
         },
         warnings: edit.warnings,
     };
@@ -2773,7 +2798,7 @@ pub(super) mod tests {
     #[serial]
     async fn protected_counterparty_previews_use_profile_requirements() {
         let recipient = account(7);
-        for signed_body in [false, true] {
+        for (signed_body, pinned) in [(false, false), (true, false), (true, true)] {
             for listed in [false, true] {
                 let raw = rule_body(NAME, "stellar_pay", BOTH_KINDS, if listed { std::slice::from_ref(&recipient) } else { &[] })
                     .replace("chain = \"*\"", "chain = \"stellar:testnet\"")
@@ -2790,6 +2815,9 @@ pub(super) mod tests {
                 let raw = document.to_string();
                 let raw = if signed_body { signed(&raw) } else { raw };
                 let fixture = Fixture::with(|| protected_testnet_profile(NAME), &raw, signed_body);
+                if pinned {
+                    fixture.pin(1, fixture.digest(), owner_public());
+                }
                 let outcome = drive(&args(&recipient), Seams::new(&fixture)).await;
                 outcome.succeeded();
                 if !signed_body || listed {
@@ -2807,10 +2835,18 @@ pub(super) mod tests {
                         Some(serde_json::json!([ENABLE_COMMAND]))
                     } else if listed {
                         None
+                    } else if pinned {
+                        Some(serde_json::json!([APPROVALS_ENDED, RESTART]))
                     } else {
                         Some(serde_json::json!([RESTART]))
                     }
                     .as_ref()
+                );
+                assert_eq!(
+                    outcome
+                        .stderr
+                        .contains(&format!("Next: {APPROVALS_ENDED}\n")),
+                    pinned && !listed
                 );
                 if !listed {
                     assert!(outcome.stderr.contains("unlisted_exhaustion: approval\n"));

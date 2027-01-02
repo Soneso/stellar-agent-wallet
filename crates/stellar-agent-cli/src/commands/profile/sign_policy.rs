@@ -36,8 +36,8 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use super::policy_authoring::{
-    PolicyPathSource, RESTART, Recheck, Start, TOTAL_RESTART, has_total_budget, installed_path,
-    raw_refusal, render_refusal, replaces_installed, write_note, write_notes,
+    Failure, PolicyPathSource, Recheck, Start, TOTAL_RESTART, has_total_budget, installed_path,
+    publication_steps, raw_refusal, render_refusal, replaces_installed, write_note, write_notes,
 };
 use crate::common::spending_preview::{SpendingPreview, write_preview_text};
 use crate::common::tty::{read_line_from_terminal, stdin_and_stderr_are_terminals};
@@ -316,10 +316,13 @@ where
         owner_source: OwnerKeySource::Keyring,
         window_path: &window_path,
     };
-    if let Err((code, detail)) = publish(&load, &rendered, atomic_write_string, None) {
-        return render_refusal(raw_refusal((code, detail)), preview.shown());
-    }
+    let pin_advanced = match publish(&load, &rendered, atomic_write_string, None) {
+        Ok(advanced) => advanced,
+        Err(failure) => return render_refusal(raw_refusal(failure), preview.shown()),
+    };
+    let protected = profile.protection_requirements().is_protected();
 
+    let approvals_ended = protected && pin_advanced;
     let mut next_steps = Vec::new();
     if installed {
         if rotating && enrolled_pubkey != derived_pubkey {
@@ -328,14 +331,14 @@ where
                 enroll_owner_key_command_with_env(&profile_name, &args.secret_env)
             ));
         }
-        if rotating && profile.protection_requirements().is_protected() {
+        if rotating && protected {
             next_steps.push(format!(
                 "Run `{}` to bind the signer to the new owner.",
                 bind_signer_command_with_env(&profile_name, &args.secret_env)
             ));
         }
-        next_steps.push(RESTART.to_owned());
     }
+    next_steps.extend(publication_steps(approvals_ended, installed));
     write_notes(
         stderr,
         rotating.then_some(("New owner", owner_address.as_str())),
@@ -587,7 +590,7 @@ fn show_rules(
 }
 
 /// Advances the pin to the signed policy and replaces the file, in the order
-/// that [`publish_signed_policy`] guarantees.
+/// that [`publish_signed_policy`] guarantees. Returns whether the pin advanced.
 ///
 /// # Errors
 ///
@@ -600,34 +603,32 @@ pub(super) fn publish(
     rendered: &str,
     replace: impl FnOnce(&std::path::Path, &str) -> io::Result<()>,
     enablement_recovery: Option<&str>,
-) -> Result<(), (&'static str, String)> {
-    publish_signed_policy(load, rendered, replace)
-        .map(|_| ())
-        .map_err(|error| match error {
-            PublishError::Policy(e) => (
-                e.wire_code(),
-                format!(
-                    "the installation's policy pin cannot advance to the signed policy file {} \
-                     ({e}). No file was written.{}",
-                    load.path.display(),
-                    enablement_recovery
-                        .map(|step| format!(" {step}"))
-                        .unwrap_or_default()
-                ),
+) -> Result<bool, Failure> {
+    publish_signed_policy(load, rendered, replace).map_err(|error| match error {
+        PublishError::Policy(e) => (
+            e.wire_code(),
+            format!(
+                "the installation's policy pin cannot advance to the signed policy file {} \
+                 ({e}). No file was written.{}",
+                load.path.display(),
+                enablement_recovery
+                    .map(|step| format!(" {step}"))
+                    .unwrap_or_default()
             ),
-            PublishError::Write {
-                error,
-                pin_advanced,
-            } => {
-                // On first use provisioning already wrote the pin before publication.
-                write_failure(
-                    load.path,
-                    &error,
-                    pin_advanced || enablement_recovery.is_some(),
-                    enablement_recovery.unwrap_or(SIGN_POLICY_RECOVERY),
-                )
-            }
-        })
+        ),
+        PublishError::Write {
+            error,
+            pin_advanced,
+        } => {
+            // On first use provisioning already wrote the pin before publication.
+            write_failure(
+                load.path,
+                &error,
+                pin_advanced || enablement_recovery.is_some(),
+                enablement_recovery.unwrap_or(SIGN_POLICY_RECOVERY),
+            )
+        }
+    })
 }
 
 /// The code of a policy body that cannot be signed, and of a signed text that
@@ -1240,6 +1241,7 @@ pub(super) mod tests {
         reason = "test-only assertions"
     )]
 
+    use super::super::policy_authoring::{APPROVALS_ENDED, RESTART};
     use serial_test::serial;
     use stellar_agent_core::hex::encode as to_hex;
     use stellar_agent_core::policy::PolicyError;
@@ -4569,7 +4571,12 @@ pub(super) mod tests {
     #[serial]
     async fn protected_rotation_names_only_remaining_steps() {
         let name = "operator";
-        for already_enrolled in [false, true] {
+        for (already_enrolled, explicit_file, separate) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
             let fixture = Fixture::with(
                 || protected_testnet_profile(name),
                 &protected_testnet_unbound_body(Some("stellar:testnet")),
@@ -4586,26 +4593,46 @@ pub(super) mod tests {
             let _new = EnvGuard::set(new.clone(), &new_key);
             let mut arguments = args(&fixture.path, &new);
             arguments.profile = Some(name.into());
-            arguments.file = None;
+            if separate {
+                let copy = fixture.path.with_file_name("review-copy.toml");
+                std::fs::copy(&fixture.path, &copy).unwrap();
+                arguments.file = Some(copy);
+            } else if !explicit_file {
+                arguments.file = None;
+            }
             arguments.previous_owner_secret_env = Some(old);
             render::take_rendered_for_test();
-            let status = run_unattended(&arguments, &fixture.profile).await;
+            let mut stderr = Vec::new();
+            let status = run_unattended_to(&arguments, &fixture.profile, &mut stderr).await;
             let output = render::take_rendered_for_test().remove(0);
             assert_eq!(status, 0, "{output}");
             let steps = output["data"]["next_steps"].as_array().unwrap();
-            let bind = usize::from(!already_enrolled);
-            assert_eq!(steps.len(), bind + 2);
+            let mut expected = Vec::new();
             if !already_enrolled {
-                assert!(steps[0].as_str().unwrap().contains(" --force`"));
+                expected.push(format!(
+                    "Run `{} --force` to enroll the new owner.",
+                    enroll_owner_key_command_with_env(name, &new)
+                ));
             }
-            assert_eq!(
-                steps[bind],
-                format!(
+            if !separate {
+                expected.push(format!(
                     "Run `{}` to bind the signer to the new owner.",
                     bind_signer_command_with_env(name, &new)
-                )
-            );
-            assert_eq!(steps[bind + 1], RESTART);
+                ));
+            }
+            if already_enrolled {
+                expected.push(APPROVALS_ENDED.to_owned());
+            }
+            if !separate {
+                expected.push(RESTART.to_owned());
+            }
+            assert_eq!(steps, &expected);
+            let stderr = String::from_utf8(stderr).unwrap();
+            let notes: Vec<_> = stderr
+                .lines()
+                .filter_map(|line| line.strip_prefix("Next: "))
+                .collect();
+            assert_eq!(notes, expected);
         }
     }
 

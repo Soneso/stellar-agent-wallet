@@ -24,8 +24,9 @@
 //! older copy together with the audit log, and nothing would detect it.
 
 use super::policy_authoring::{
-    Failure, POLICY_VERSION_REQUIRED, RESTART, Recheck, Start, acquire, changed, is_v2,
-    missing_pin_lock_detail, raw_refusal, read_pin_checked, rotation_failure, write_notes,
+    Failure, POLICY_VERSION_REQUIRED, Recheck, Start, acquire, changed, is_v2,
+    missing_pin_lock_detail, publication_steps, raw_refusal, read_pin_checked, rotation_failure,
+    write_notes,
 };
 use super::sign_policy::{
     SignedRules, Signing, atomic_write_string, confirm_and_sign, prepare_policy, publish,
@@ -796,13 +797,11 @@ pub(super) async fn execute(
         &entry,
         &nonce,
     )?;
-    let mut next = vec![
-        format!(
-            "stellar-agent profile enable-protections --profile {} --check",
-            shell_word(name)
-        ),
-        RESTART.to_owned(),
-    ];
+    let mut next = vec![format!(
+        "stellar-agent profile enable-protections --profile {} --check",
+        shell_word(name)
+    )];
+    next.extend(publication_steps(exists, true));
     if profile.chain_id.is_mainnet() && !stellar_agent_core::build_info::MAINNET_WRITE {
         next.push("Mainnet writes require a build with mainnet-write enabled.".into());
     }
@@ -1393,7 +1392,7 @@ pub(super) mod tests {
         clippy::panic,
         reason = "test fixtures fail loudly"
     )]
-    use super::super::policy_authoring::pin_read_failure;
+    use super::super::policy_authoring::{APPROVALS_ENDED, RESTART, pin_read_failure};
     use super::*;
     use futures::executor::block_on;
     use stellar_agent_test_support::env_guard::ScopedEnvVar;
@@ -2050,23 +2049,29 @@ pub(super) mod tests {
         );
         assert_pin_names(&fixture, &output);
         assert_eq!(output["spending_summary"]["authority_status"], "verified");
-        let mut next = vec![
-            "stellar-agent profile enable-protections --profile operator --check",
-            RESTART,
-        ];
-        if !cfg!(feature = "mainnet-write") {
-            next.push("Mainnet writes require a build with mainnet-write enabled.");
-        }
-        assert_eq!(output["next"], serde_json::json!(next));
+        assert_next(&output, false);
         let stderr = String::from_utf8(fixture.preview.borrow().clone()).unwrap();
         let nonce = get(&fixture.nonce_ref()).unwrap();
         assert!(!output.to_string().contains(&nonce));
         assert!(!stderr.contains(&nonce));
-        for step in next {
-            assert!(stderr.contains(step));
+        for step in output["next"].as_array().unwrap() {
+            assert!(stderr.contains(step.as_str().unwrap()));
         }
         assert_eq!(check_native_body(&mut fixture).unwrap()["valid"], true);
     }
+
+    fn assert_next(output: &serde_json::Value, rotated: bool) {
+        let mut next = vec!["stellar-agent profile enable-protections --profile operator --check"];
+        if rotated {
+            next.push(APPROVALS_ENDED);
+        }
+        next.push(RESTART);
+        if !cfg!(feature = "mainnet-write") {
+            next.push("Mainnet writes require a build with mainnet-write enabled.");
+        }
+        assert_eq!(output["next"], serde_json::json!(next));
+    }
+
     #[test]
     #[serial]
     fn check_preserves_every_persisted_value_for_absent_and_advancing_pins() {
@@ -3578,6 +3583,7 @@ pub(super) mod tests {
         fixture.args.rotate = true;
         let output = fixture.run().unwrap();
         assert_eq!(output["rotated"], true);
+        assert_next(&output, true);
         assert_ne!(get(&fixture.nonce_ref()).unwrap(), old_nonce);
         let mut old = before.parse::<toml_edit::DocumentMut>().unwrap();
         old["sequence"] = toml_edit::value(8);

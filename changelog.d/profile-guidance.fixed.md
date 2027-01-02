@@ -1,0 +1,3 @@
+- `profile enroll-owner-key` no longer advises to remove a keyring entry that can belong to another installation.
+- After new rules are signed on a protected profile, the answer says that waiting approval requests have ended, except for x402 payments and clawback opt-ins.
+- `profile init` names the full path of the policy file and the fields that each provider needs, and its refusals name the missing flag or answer.
