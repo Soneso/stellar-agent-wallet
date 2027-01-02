@@ -1,0 +1,3 @@
+- When a prepared action is refused because its nonce is no longer valid, the answer names a restart of the MCP server as a possible cause.
+- The refusal of an outdated transaction says that a new preparation can ask for a new approval.
+- `stellar_policy_usage` and `profile policy usage` name three limits that their answer leaves out.

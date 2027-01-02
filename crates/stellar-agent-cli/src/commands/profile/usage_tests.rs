@@ -111,6 +111,10 @@ async fn usage_matches_the_idle_server_until_the_owner_signs_again() {
         assert_eq!(rc, 0, "{cli}");
         let mcp = tool(&server).await;
         assert_eq!(cli["data"], mcp["data"], "{mcp}");
+        assert_eq!(
+            cli["data"]["note"],
+            "Payments with an open result count as used. Windows roll and do not follow calendar days. Signing the rules again restarts the total budget. A remaining balance grants no permission. The cap per payment, the amount from which the owner must approve, and the allowed recipients are not part of this answer."
+        );
         assert_eq!(cli["data"]["policy"], "signed");
         assert_eq!(
             cli["data"]["limits"].as_array().unwrap().last().unwrap()["left"],

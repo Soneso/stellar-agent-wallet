@@ -29,7 +29,7 @@ use super::{
 };
 
 // Both surfaces must explain how a reading differs from permission to pay.
-const NOTE: &str = "Payments with an open result count as used. Windows roll and do not follow calendar days. Signing the rules again restarts the total budget. A remaining balance grants no permission.";
+const NOTE: &str = "Payments with an open result count as used. Windows roll and do not follow calendar days. Signing the rules again restarts the total budget. A remaining balance grants no permission. The cap per payment, the amount from which the owner must approve, and the allowed recipients are not part of this answer.";
 
 // Only the protections check requires a pin even before the first payment.
 #[derive(Clone, Copy)]

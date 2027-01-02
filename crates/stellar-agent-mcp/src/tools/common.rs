@@ -775,7 +775,7 @@ pub(super) fn stale_envelope_result() -> rmcp::model::CallToolResult {
     business_error_result(
         "simulation.divergence",
         format!(
-            "this call sent nothing, because its values or the account no longer match the prepared transaction. {CHECK_EARLIER_COMMIT} Otherwise commit with the values of the preparation, or prepare again when the account has changed since"
+            "this call sent nothing, because its values or the account no longer match the prepared transaction. {CHECK_EARLIER_COMMIT} Otherwise commit with the values of the preparation, or prepare again when the account has changed since. A new preparation can ask for a new approval"
         ),
     )
 }
@@ -938,7 +938,7 @@ pub(super) mod bounds_test_support {
             if code == "simulation.divergence" {
                 assert_eq!(
                     message,
-                    "this call sent nothing, because its values or the account no longer match the prepared transaction. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise commit with the values of the preparation, or prepare again when the account has changed since"
+                    "this call sent nothing, because its values or the account no longer match the prepared transaction. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise commit with the values of the preparation, or prepare again when the account has changed since. A new preparation can ask for a new approval"
                 );
             }
             if let Some(label) = label {
@@ -3880,7 +3880,7 @@ fn nonce_verification_error_result(
             err.wire_code(),
             nonce_retry_message(
                 tool_name,
-                "the nonce has expired or does not fit this commit.",
+                "the nonce has expired, does not fit this commit, or was prepared before this server started.",
                 "Otherwise prepare again for a new nonce",
             ),
         ),
@@ -7539,7 +7539,7 @@ pub(crate) mod tests {
     }
 
     /// Queue lookup and nonce verification must give the same refusal.
-    pub(in crate::tools) const EXPIRED_NONCE_MESSAGE: &str = "the nonce has expired or does not fit this commit. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise prepare again for a new nonce";
+    pub(in crate::tools) const EXPIRED_NONCE_MESSAGE: &str = "the nonce has expired, does not fit this commit, or was prepared before this server started. If an earlier commit may have gone through, find that out first: ask stellar_transaction_status with its hash, or let the owner look at the account when no hash is known. Otherwise prepare again for a new nonce";
 
     #[test]
     fn nonce_expired_and_hmac_mismatch_have_identical_wire_message() {
