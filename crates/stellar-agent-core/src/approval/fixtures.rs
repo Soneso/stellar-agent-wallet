@@ -136,14 +136,17 @@ pub const SHOWN_KIND_NAMES: [(&str, &str); 12] = [
     ("<b>\u{202e}\u{1b}[2K", "<b>\u{202e}\u{1b}[2K"),
 ];
 
-/// Simulates a durable read after the server releases the inbox lock.
+/// A valid business ID that would close an unescaped JSON data island.
+pub const INBOX_REFERENCE: &str = "</script><b>approved</b>&";
+
+/// Marks revocations and agent references after the server releases the inbox lock.
 ///
 /// # Errors
 /// Returns the unavailable-policy error when the fixture has no revocation data.
 ///
 /// # Panics
 /// Panics if the supplied inbox is still locked or cannot be opened.
-pub fn mark_revoked(
+pub fn mark_inbox_views(
     views: &mut [super::PendingApprovalView],
     inbox: Option<&std::path::Path>,
     revoked: Option<&std::collections::BTreeSet<String>>,
@@ -154,7 +157,10 @@ pub fn mark_revoked(
     }
     let revoked = revoked.ok_or(crate::ApprovalFailure::PresencePolicyUnavailable)?;
     for view in views {
-        view.revoked = !view.is_tombstone() && revoked.contains(&view.approval_nonce);
+        if !view.is_tombstone() {
+            view.revoked = revoked.contains(&view.approval_nonce);
+            view.agent_reference = Some(INBOX_REFERENCE.to_owned());
+        }
     }
     Ok(())
 }

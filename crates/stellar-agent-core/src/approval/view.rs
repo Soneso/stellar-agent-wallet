@@ -30,6 +30,10 @@ pub struct PendingApprovalView {
     /// Id the operator passes to `approve --id`.
     pub approval_nonce: String,
 
+    /// The linked operation's business ID, for display on inbox cards only.
+    #[serde(skip)]
+    pub agent_reference: Option<String>,
+
     /// Name of the entry's kind, as [`ApprovalKind::kind_name`] gives it.
     pub kind_name: &'static str,
 
@@ -1023,6 +1027,7 @@ impl PendingApprovalView {
             attested,
             revoked: false,
             invalidated_reason: None,
+            agent_reference: None,
             summary,
             sac_fee_consent: None,
         }

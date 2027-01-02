@@ -1395,7 +1395,7 @@ mod tests {
             &self,
             views: &mut [stellar_agent_core::approval::PendingApprovalView],
         ) -> Result<(), stellar_agent_core::WalletError> {
-            stellar_agent_core::approval::fixtures::mark_revoked(
+            stellar_agent_core::approval::fixtures::mark_inbox_views(
                 views,
                 Some(&self.inbox_path),
                 self.revoked.lock().unwrap().as_ref(),
@@ -2886,6 +2886,7 @@ mod tests {
     #[test]
     #[serial]
     fn inbox_sinks_carry_a_bidi_memo_escaped() {
+        use stellar_agent_core::approval::fixtures::INBOX_REFERENCE;
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2937,6 +2938,8 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK);
             let bytes = to_bytes(resp.into_body(), 256 * 1024).await.unwrap();
             let html = std::str::from_utf8(&bytes).unwrap();
+            let island = data_island(html, "pending-data");
+            assert!(!html.contains(INBOX_REFERENCE));
             assert!(html.contains(r#""value":"memo\\u{202e}""#), "{html}");
             assert!(!html.contains('\u{202e}'), "{html}");
 
@@ -2946,6 +2949,9 @@ mod tests {
             let body = std::str::from_utf8(&bytes).unwrap();
             assert!(!body.contains('\u{202e}'), "{body}");
             let json: serde_json::Value = serde_json::from_str(body).unwrap();
+            for data in [&island, &json] {
+                assert_eq!(data["pending"][0]["agent_reference"], INBOX_REFERENCE);
+            }
             assert_eq!(
                 json["pending"][0]["summary"]["memo"]["value"],
                 r"memo\u{202e}"

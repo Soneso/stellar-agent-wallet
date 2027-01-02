@@ -231,6 +231,7 @@ fn payment_approval_summary(
         ));
     };
     let mut view = json!({
+        "source": summary.source,
         "to": destination,
         "amount_stroops": amount_stroops.to_string(),
         "asset": asset,
@@ -2655,6 +2656,42 @@ pub(crate) mod tests {
         .assemble(91, 137, None, None)
         .unwrap()
     }
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "verified payment fixtures")]
+    fn payment_approval_summary_uses_the_effective_payer() {
+        use stellar_agent_core::approval::{
+            ApprovalKind, IntentAsset, fixtures::sac_payment_pending,
+        };
+        use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
+
+        let payment = SignedTestEnvelope::builder([1; 32])
+            .operation_source([2; 32])
+            .build();
+        let summary = payment_approval_summary(payment.envelope_xdr(), None, None).unwrap();
+        assert_eq!(summary["source"], payment.account_ids()[1]);
+
+        let entry = sac_payment_pending(
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+            IntentAsset::Native,
+        );
+        let ApprovalKind::PaymentSimulated {
+            envelope_xdr_b64,
+            sac_payment_context: Some(context),
+            ..
+        } = entry.kind
+        else {
+            panic!("expected a contract payment");
+        };
+        let verified =
+            stellar_agent_core::sac_payment::verify_sac_payment(&envelope_xdr_b64, &context)
+                .unwrap();
+        let summary = payment_approval_summary(&envelope_xdr_b64, Some(&verified), None).unwrap();
+        // The contract fixture transfers from the account with this public key.
+        const PAYER: stellar_strkey::ed25519::PublicKey =
+            stellar_strkey::ed25519::PublicKey([1; 32]);
+        assert_eq!(summary["source"], PAYER.to_string().as_str());
+    }
+
     /// A contract payment's entry keeps the captured interval: a clock before
     /// its start or at its end refuses as an expired approval does.
     #[test]

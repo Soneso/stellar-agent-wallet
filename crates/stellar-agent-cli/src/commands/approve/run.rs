@@ -153,6 +153,24 @@ fn missing_id_refusal() -> WalletError {
     })
 }
 
+fn consent_error_envelope(error: &WalletError) -> Envelope<()> {
+    use stellar_agent_core::error::{
+        AuthError, ENROLLED_SIGNER_MISMATCH_CODE, ENROLLED_SIGNER_MISMATCH_MESSAGE,
+    };
+
+    if matches!(
+        error,
+        WalletError::Auth(AuthError::EnrolledSignerMismatch { .. })
+    ) {
+        Envelope::err_raw(
+            ENROLLED_SIGNER_MISMATCH_CODE,
+            ENROLLED_SIGNER_MISMATCH_MESSAGE,
+        )
+    } else {
+        Envelope::err(error)
+    }
+}
+
 pub(crate) async fn run(args: RunArgs) -> i32 {
     let nonce = match &args.id {
         Some(n) if !n.is_empty() => n.clone(),
@@ -227,7 +245,7 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
     store = match recover_durable_consent(store, &store_path, &context, &profile, &nonce) {
         Ok(store) => store,
         Err(error) => {
-            render::render_json(&Envelope::<()>::err(&error));
+            render::render_json(&consent_error_envelope(&error));
             return 1;
         }
     };
@@ -277,7 +295,7 @@ pub(crate) async fn run(args: RunArgs) -> i32 {
                 0
             }
             Err(e) => {
-                render::render_json(&Envelope::<()>::err(&e));
+                render::render_json(&consent_error_envelope(&e));
                 1
             }
         };

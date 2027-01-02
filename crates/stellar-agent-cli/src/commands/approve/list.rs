@@ -237,6 +237,7 @@ fn base_account_note(base: Option<&str>) -> String {
 fn render_summary_line(view: &PendingApprovalView) -> String {
     match &view.summary {
         ApprovalSummaryView::Payment {
+            source,
             to,
             to_base,
             amount_stroops,
@@ -246,13 +247,14 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             memo,
             ..
         } => format!(
-            "pay up to {} of {asset} to {to}{}, who receives at least {} of {dest_asset}, memo {}",
+            "pay up to {} of {asset} from {source} to {to}{}, who receives at least {} of {dest_asset}, memo {}",
             amount_with_stroops(i128::from(*amount_stroops), asset),
             base_account_note(to_base.as_deref()),
             amount_with_stroops(i128::from(*dest_amount), dest_asset),
             memo.display()
         ),
         ApprovalSummaryView::Payment {
+            source,
             to,
             to_base,
             amount_stroops,
@@ -260,7 +262,7 @@ fn render_summary_line(view: &PendingApprovalView) -> String {
             memo,
             ..
         } => format!(
-            "pay {} of {asset} to {to}{}, memo {}",
+            "pay {} of {asset} from {source} to {to}{}, memo {}",
             amount_with_stroops(i128::from(*amount_stroops), asset),
             base_account_note(to_base.as_deref()),
             memo.display()
@@ -891,7 +893,7 @@ mod tests {
             (
                 true,
                 format!(
-                    "{pending_nonce}  {:<24}  pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"  (expired)\n\nResolved\n{rejected_nonce}  {:<24}  rejected (payment)  (expired)\n(revoked approvals are not marked: validation.profile_not_found)",
+                    "{pending_nonce}  {:<24}  pay 0.1 XLM (1000000 stroops) of XLM from {SOURCE_G} to {DEST_G}, memo text \"hi\"  (expired)\n\nResolved\n{rejected_nonce}  {:<24}  rejected (payment)  (expired)\n(revoked approvals are not marked: validation.profile_not_found)",
                     "PaymentSimulated", "Rejected"
                 ),
             ),
@@ -1087,11 +1089,11 @@ mod tests {
         assert!(expired_rejected.expired);
 
         let expected_live_pending = format!(
-            "{}  {:<KIND_COLUMN_WIDTH$}  pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"  (expires in 1m00s)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  pay 0.1 XLM (1000000 stroops) of XLM from {SOURCE_G} to {DEST_G}, memo text \"hi\"  (expires in 1m00s)",
             live_pending.approval_nonce, "PaymentSimulated"
         );
         let expected_expired_pending = format!(
-            "{}  {:<KIND_COLUMN_WIDTH$}  pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"  (expired)",
+            "{}  {:<KIND_COLUMN_WIDTH$}  pay 0.1 XLM (1000000 stroops) of XLM from {SOURCE_G} to {DEST_G}, memo text \"hi\"  (expired)",
             expired_pending.approval_nonce, "PaymentSimulated"
         );
         let expected_live_consumed = format!(
@@ -1322,7 +1324,9 @@ mod tests {
         let mut view = store.snapshot(0).into_iter().next().unwrap();
         assert_eq!(
             render_summary_line(&view),
-            format!("pay 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, memo text \"hi\"")
+            format!(
+                "pay 0.1 XLM (1000000 stroops) of XLM from {SOURCE_G} to {DEST_G}, memo text \"hi\""
+            )
         );
 
         // Path payment
@@ -1339,7 +1343,7 @@ mod tests {
         assert_eq!(
             render_summary_line(&view),
             format!(
-                "pay up to 0.1 XLM (1000000 stroops) of XLM to {DEST_G}, who receives at least \
+                "pay up to 0.1 XLM (1000000 stroops) of XLM from {SOURCE_G} to {DEST_G}, who receives at least \
                  0.25 USDC (2500000 stroops) of {received}, memo text \"hi\""
             )
         );
@@ -1716,8 +1720,8 @@ mod tests {
 
     /// The pinned digests of [`rendered_list_outputs`].
     const BASE_LIST_OUTPUTS: &[&str] = &[
-        "d478e438e02bc230cddb4098a03441e4b29535ba173ea233f0ac16a11363a942",
-        "981c0a6fb81527d3d8f8367cd0d169843dd32957e57ac557ed950b96196f6a77",
+        "da426cca8f46a9fe706175927c9631f7b1aa83af97f873d88c7cf3c296e1b139",
+        "65c17542981894ace384326ece59cf118fd59b6af6cae634d9cd2b7eb3aa58c0",
         "143a626ceff7975f1a460ef4a7b0f073e02f385235b039afc80fc9f18f59e004",
         "72c3fd5db150991a6340f8ea833424d63e7777a30d9f821c69310606667d9fed",
     ];

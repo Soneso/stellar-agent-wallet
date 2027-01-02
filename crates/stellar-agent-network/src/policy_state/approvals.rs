@@ -1869,8 +1869,8 @@ impl<'a> ApprovalStatus<'a> {
         self.inbox_states(&mut [])
     }
 
-    /// Reads the durable states and marks the displayed entries from the same
-    /// image. Only the views carry invalidations, never the states used for collection.
+    /// Reads durable states and agent references from the same snapshot.
+    /// Only the displayed views carry references and invalidations. Collection uses the states.
     ///
     /// # Errors
     ///
@@ -1900,10 +1900,14 @@ impl<'a> ApprovalStatus<'a> {
             states.insert(record.nonce.clone(), state);
             if let Some(view) = displayed.remove(&record.nonce) {
                 view.revoked = state == ApprovalState::Revoked;
-                view.invalidated_reason = super::operations::records(&wire)
+                let operation = super::operations::records(&wire)
                     .iter()
-                    .find(|op| record.linked_to(op))
-                    .and_then(|op| check.reason(record, op, (*now)?));
+                    .find(|op| record.linked_to(op));
+                view.agent_reference = operation
+                    .and_then(|op| op.business_id.as_ref())
+                    .map(|id| id.as_str().to_owned());
+                view.invalidated_reason =
+                    operation.and_then(|op| check.reason(record, op, (*now)?));
             }
         }
         Ok(states)

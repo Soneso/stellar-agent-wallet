@@ -19,6 +19,39 @@ use stellar_agent_mcp::server::WalletServer;
 
 const NAME: &str = "approval-status-test";
 
+#[test]
+fn status_accepts_exactly_one_id() {
+    use clap::Parser as _;
+    use clap::error::ErrorKind;
+    let parse = |args: &[&str]| {
+        crate::Cli::try_parse_from(
+            ["stellar-agent", "approve", "status"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+    };
+    for id in ["request", "-request"] {
+        for args in [&[id][..], &["--id", id]] {
+            let crate::Commands::Approve(approve) = parse(args).unwrap().command else {
+                panic!("expected approve");
+            };
+            let Some(super::super::ApproveSubcommand::Status(status)) = approve.subcommand else {
+                panic!("expected status");
+            };
+            assert_eq!(status.approval_id(), id);
+        }
+    }
+    for (args, kind) in [
+        (&[][..], ErrorKind::MissingRequiredArgument),
+        (&["one", "--id", "two"], ErrorKind::ArgumentConflict),
+        (&["--id", "one", "two"], ErrorKind::ArgumentConflict),
+        (&["--id", "one", "--id", "two"], ErrorKind::ArgumentConflict),
+        (&["one", "two"], ErrorKind::UnknownArgument),
+    ] {
+        assert_eq!(parse(args).unwrap_err().kind(), kind, "{args:?}");
+    }
+}
+
 fn write_entries(path: &std::path::Path, entries: &[PendingApproval]) {
     #[derive(serde::Serialize)]
     struct File<'a> {

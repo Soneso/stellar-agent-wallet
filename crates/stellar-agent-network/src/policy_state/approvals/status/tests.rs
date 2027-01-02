@@ -203,12 +203,18 @@ fn approval_status_retains_policy_payment_without_consent() {
             .unwrap()
             .unwrap();
         assert!(json!(operation)["approval"].is_null());
-        let mut inbox =
-            [stellar_agent_core::approval::PendingApprovalView::from_entry(&entry, now)];
+        use stellar_agent_core::approval::PendingApprovalView;
+        let mut inbox = [
+            PendingApprovalView::from_entry(&entry, now),
+            PendingApprovalView::from_entry(&fx.entry, now),
+        ];
         ApprovalStatus::new(&fx.store, fx.fixture.profile())
             .inbox_states(&mut inbox)
             .unwrap();
         assert_eq!(inbox[0].invalidated_reason, None);
+        assert_eq!(inbox[0].agent_reference.as_deref(), Some("order-1"));
+        assert!(json!(inbox[0]).get("agent_reference").is_none());
+        assert_eq!(inbox[1].agent_reference, None);
     };
     check_attempt(&fx);
     assert_exposure(&inspect(&fx, now).unwrap(), Some(1), Some(FIRST), "unknown");

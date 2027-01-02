@@ -556,7 +556,7 @@ async fn checked_case(
             assert!(data["nonce"].as_str().is_some_and(|s| !s.is_empty()));
             let mut terms = match op {
                 Pay => {
-                    json!({"to":DESTINATION,"amount_stroops":"10000000","asset":"XLM","memo":null,"memo_details":{"kind":"none"}})
+                    json!({"source":source,"to":DESTINATION,"amount_stroops":"10000000","asset":"XLM","memo":null,"memo_details":{"kind":"none"}})
                 }
                 Claim => {
                     json!({"source":source,"amount_stroops":"100000000","asset":"XLM","balance_id_hex72":format!("00000000{BALANCE_ID}"),"balance_id_strkey":CLAIM_ADDRESS})

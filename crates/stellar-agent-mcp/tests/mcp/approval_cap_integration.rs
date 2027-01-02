@@ -1854,6 +1854,7 @@ async fn payment_approval_facts_on_route(toolset: bool) {
         assert!(summary_memo.is_none());
         assert_eq!(*summary_simulated_seq_num, 43);
         let facts = classic_entry_summary(&entry.kind).unwrap().unwrap();
+        assert_eq!(summary["source"], facts.source);
         assert_eq!(serde_json::to_value(facts.memo).unwrap(), details);
     }
     assert_eq!(h.signer_reads.load(Ordering::SeqCst), 0);

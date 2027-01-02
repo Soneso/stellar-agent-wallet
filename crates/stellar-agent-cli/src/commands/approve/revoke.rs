@@ -2895,7 +2895,7 @@ pub(super) mod tests {
         for shown in ["<h1>Request blocked</h1>", BLOCKED, "href=\"/inbox\""] {
             assert!(html.contains(shown), "{shown}: {html}");
         }
-        for absent in ["<script", "<button", nonce] {
+        for absent in ["<script", "<button", "revoke-note", nonce] {
             assert!(!html.contains(absent), "{absent}: {html}");
         }
     }
@@ -2914,7 +2914,9 @@ pub(super) mod tests {
             let (listener, browser) = Browser::start(&f, signed).await;
             let html = browser.page(&f.entry.approval_nonce).await;
             for marker in [
+                "id=\"presence-reject\"",
                 "id=\"revoke-btn\"",
+                r#"<p id="revoke-note">Reject and Block both refuse this request. Block also closes its record in the wallet, so that it can never be approved. Nothing is approved yet.</p>"#,
                 "id=\"revoke-data\"",
                 "/static/revoke.js",
                 "/static/revoke.css",

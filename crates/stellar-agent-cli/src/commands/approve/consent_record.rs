@@ -791,7 +791,8 @@ mod tests {
         for _ in 0..2 {
             crate::common::render::take_rendered_for_test();
             let code = super::super::status::run(super::super::status::StatusArgs {
-                approval_id: f.entry.approval_nonce.clone(),
+                approval_id: Some(f.entry.approval_nonce.clone()),
+                id: None,
                 profile: Some(f.core.name().into()),
             })
             .await;
@@ -842,7 +843,8 @@ mod tests {
             }
             crate::common::render::take_rendered_for_test();
             let code = super::super::status::run(super::super::status::StatusArgs {
-                approval_id: f.entry.approval_nonce.clone(),
+                approval_id: Some(f.entry.approval_nonce.clone()),
+                id: None,
                 profile: Some(f.core.name().into()),
             })
             .await;
@@ -893,7 +895,8 @@ mod tests {
             for _ in 0..2 {
                 crate::common::render::take_rendered_for_test();
                 let code = super::super::status::run(super::super::status::StatusArgs {
-                    approval_id: f.entry.approval_nonce.clone(),
+                    approval_id: Some(f.entry.approval_nonce.clone()),
+                    id: None,
                     profile: Some(f.core.name().into()),
                 })
                 .await;
@@ -993,7 +996,8 @@ mod tests {
                 crate::common::render::take_rendered_for_test();
                 assert_eq!(
                     super::super::status::run(super::super::status::StatusArgs {
-                        approval_id: f.entry.approval_nonce.clone(),
+                        approval_id: Some(f.entry.approval_nonce.clone()),
+                        id: None,
                         profile: Some(f.core.name().into()),
                     })
                     .await,

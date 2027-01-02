@@ -2248,7 +2248,24 @@ async fn a_former_signer_blocks_consent_and_invalidates_both_status_surfaces() {
             &fixture.current_policy(),
         )
         .unwrap_err();
-        assert_eq!(refusal.code(), "auth.enrolled_signer_mismatch");
+        use stellar_agent_core::error::{
+            ENROLLED_SIGNER_MISMATCH_CODE, ENROLLED_SIGNER_MISMATCH_MESSAGE,
+        };
+        assert_eq!(refusal.code(), ENROLLED_SIGNER_MISMATCH_CODE);
+        let (rc, output) = crate::commands::approve::status::tests::dispatch(
+            name,
+            &["approve", "--id", &entry.approval_nonce],
+        )
+        .await;
+        assert_eq!(rc, 1, "{output}");
+        assert_eq!(
+            output["error"]["code"], ENROLLED_SIGNER_MISMATCH_CODE,
+            "{output}"
+        );
+        assert_eq!(
+            output["error"]["message"], ENROLLED_SIGNER_MISMATCH_MESSAGE,
+            "{output}"
+        );
 
         let mut server = WalletServer::new(profile).unwrap();
         server.set_policy_engine_for_test(std::sync::Arc::new(
