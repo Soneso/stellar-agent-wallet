@@ -144,13 +144,12 @@ fn approval_status_before_signing_has_no_result() {
     assert_unsent(&inspect_compacted(&fx, now, OperationState::NotSent));
 }
 
-#[test]
-#[serial(clock)]
-#[serial]
-fn approval_status_retains_policy_payment_without_consent() {
+/// A payment bound to the policy digest, alongside the fixture's envelope request.
+pub(in crate::policy_state) fn intent_payment()
+-> (Fx, stellar_agent_core::approval::PendingApproval) {
     use stellar_agent_core::approval::protected_fixtures::ProtectedConsentFixture;
 
-    // Keep the request live through the policy change and attempt confirmation.
+    // Long enough for the policy change and attempt, shorter than rejecting_inbox's ten minutes.
     const TTL: u64 = 300_000;
     let fixture = ProtectedConsentFixture::new("approvals");
     let (entry, intent) = fixture.intent_payment(TTL);
@@ -168,6 +167,14 @@ fn approval_status_retains_policy_payment_without_consent() {
         [0; 32],
         TTL,
     );
+    (fx, entry)
+}
+
+#[test]
+#[serial(clock)]
+#[serial]
+fn approval_status_retains_policy_payment_without_consent() {
+    let (mut fx, entry) = intent_payment();
     let record = fx.open().record;
     let now = record.created_at_ms;
     let waiting = fx.wire();
@@ -748,7 +755,7 @@ fn a_settled_record_keeps_its_state_beside_a_rejection() {
 
 /// An inbox that holds a rejection of the fixture's request, made at `now` and
 /// valid for ten minutes.
-fn rejecting_inbox(fx: &Fx, now: u64) -> std::path::PathBuf {
+pub(in crate::policy_state) fn rejecting_inbox(fx: &Fx, now: u64) -> std::path::PathBuf {
     let path = fx.fixture.home().join("rejecting.toml");
     let mut inbox = stellar_agent_core::approval::PendingApprovalStore::open(path.clone()).unwrap();
     inbox.insert(fx.entry.clone(), now).unwrap();

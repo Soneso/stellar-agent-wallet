@@ -1179,14 +1179,16 @@ impl WalletServer {
         &self,
     ) -> Result<stellar_agent_core::approval::PendingApprovalStore, stellar_agent_core::WalletError>
     {
-        let directory = self.resolve_approval_dir().map_err(|error| {
-            stellar_agent_core::error::ValidationError::ConfigInvalid {
-                component: "approval",
-                reason: error.to_string(),
-            }
-        })?;
+        let path = self
+            .approval_store_path(&self.profile_name_for_approval())
+            .map_err(
+                |error| stellar_agent_core::error::ValidationError::ConfigInvalid {
+                    component: "approval",
+                    reason: error.to_string(),
+                },
+            )?;
         stellar_agent_core::approval::open_with_retry(
-            &directory.join(format!("{}.toml", self.profile_name_for_approval())),
+            &path,
             stellar_agent_core::approval::DEFAULT_RETRY_ATTEMPTS,
             stellar_agent_core::approval::DEFAULT_RETRY_BACKOFF,
         )

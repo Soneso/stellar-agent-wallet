@@ -194,31 +194,67 @@ fn operation_projection_state_matrix() {
 #[serial]
 fn operation_projection_awaiting_approval() {
     use super::super::projection::ApprovalLinkState;
-    let mut fx = super::super::super::approvals::tests::Fx::new(300_000);
-    let opened = fx.open();
-    let status = OperationStatus::new(&fx.store, fx.fixture.profile());
-    let parked = status.projection(&fx.operation).unwrap().unwrap();
-    assert_eq!(parked.state, OperationState::AwaitingApproval);
-    assert_eq!(
-        parked.approval,
-        Some(ApprovalLink {
-            id: opened.record.nonce.clone(),
-            state: ApprovalLinkState::Pending,
-            reason: None,
-        })
-    );
-    fx.clock.set(opened.record.waiting_expires_at_ms);
-    assert_eq!(
-        status
+    use crate::policy_state::approvals::{
+        status::tests::{intent_payment, rejecting_inbox},
+        tests::Fx,
+    };
+    use stellar_agent_core::approval::{PendingApprovalStore, inspection::InspectionReason};
+
+    let link = |fx: &Fx, inbox: &std::path::Path| {
+        let parked = OperationStatus::new(&fx.store, fx.fixture.profile())
+            .with_inbox(Some(inbox))
             .projection(&fx.operation)
             .unwrap()
-            .unwrap()
-            .approval
-            .unwrap()
-            .state,
+            .unwrap();
+        assert_eq!(parked.state, OperationState::AwaitingApproval);
+        parked.approval.unwrap()
+    };
+    {
+        // Keep the durable request live beyond the ten-minute rejection.
+        const WAIT_MS: u64 = 3_600_000;
+        let mut fx = Fx::new(WAIT_MS);
+        let opened = fx.open().record;
+        let pending = ApprovalLink {
+            id: opened.nonce.clone(),
+            state: ApprovalLinkState::Pending,
+            reason: None,
+        };
+        assert_eq!(link(&fx, &fx.fixture.store_path()), pending);
+        let inbox = rejecting_inbox(&fx, opened.created_at_ms);
+        let locked = PendingApprovalStore::open(inbox.clone()).unwrap();
+        assert_eq!(link(&fx, &inbox), pending, "locked inbox");
+        let expiry = locked.get(&opened.nonce).unwrap().expires_at_unix_ms;
+        drop(locked);
+        assert_eq!(link(&fx, &inbox).state, ApprovalLinkState::Rejected);
+        fx.clock.set(expiry);
+        assert_eq!(link(&fx, &inbox), pending, "expired rejection");
+        fx.clock.set(opened.waiting_expires_at_ms);
+        assert_eq!(
+            link(&fx, &inbox).state,
+            ApprovalLinkState::Expired,
+            "the exclusive waiting boundary"
+        );
+        fx.clock.set(opened.created_at_ms);
+        fx.consent();
+        assert_eq!(link(&fx, &inbox), pending, "consent takes precedence");
+    }
+
+    let (mut fx, entry) = intent_payment();
+    fx.entry = entry;
+    let opened = fx.open().record;
+    let inbox = rejecting_inbox(&fx, opened.created_at_ms);
+    fx.clock.set(opened.waiting_expires_at_ms);
+    assert_eq!(
+        link(&fx, &inbox).state,
         ApprovalLinkState::Expired,
-        "the exclusive waiting boundary"
+        "expiry precedes a live rejection"
     );
+    fx.clock.set(opened.created_at_ms);
+    fx.fixture
+        .sign_policy(&[&stellar_agent_test_support::webauthn::fixture_authenticator()]);
+    let invalidated = link(&fx, &inbox);
+    assert_eq!(invalidated.state, ApprovalLinkState::Invalidated);
+    assert_eq!(invalidated.reason, Some(InspectionReason::PolicyResigned));
 }
 
 /// A retry has no hash until exposure. An explicit hash still selects the

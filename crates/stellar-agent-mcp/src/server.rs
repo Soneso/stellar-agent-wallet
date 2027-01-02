@@ -1137,6 +1137,16 @@ impl WalletServer {
         stellar_agent_core::profile::schema::default_approval_dir()
     }
 
+    /// The profile's inbox uses the same directory for status, preparation, and commit.
+    pub(crate) fn approval_store_path(
+        &self,
+        profile_name: &str,
+    ) -> Result<std::path::PathBuf, stellar_agent_core::profile::schema::StateDirError> {
+        self.resolve_approval_dir()
+            .inspect_err(|error| tracing::debug!(%error, "could not locate the approval inbox"))
+            .map(|dir| dir.join(format!("{profile_name}.toml")))
+    }
+
     /// This profile's window-state path. Its directory also holds the lock of
     /// the spent-approval record.
     pub(crate) fn resolve_policy_window_state_path(&self) -> std::path::PathBuf {

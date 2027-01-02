@@ -55,19 +55,7 @@ enum Failure {
 }
 impl From<OwnerSeedError> for Failure {
     fn from(error: OwnerSeedError) -> Self {
-        let detail = match error {
-            // The value of the flag is not repeated. An operator can put the
-            // secret key there by mistake.
-            OwnerSeedError::NotSet => {
-                "--owner-secret-env names an environment variable that is not set".to_owned()
-            }
-            OwnerSeedError::Invalid => {
-                "--owner-secret-env names an environment variable that does not hold a valid \
-                 secret key (S...)"
-                    .to_owned()
-            }
-            OwnerSeedError::Unlock(detail) => detail,
-        };
+        let detail = error.message("--owner-secret-env");
         Self::Refused("profile.bind_signer_owner_seed", detail)
     }
 }

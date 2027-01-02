@@ -90,9 +90,9 @@ use stellar_agent_core::policy::v1::verified::{
 use super::init::passkey_step;
 use super::policy_check::{BootstrapPolicy, validate_bootstrap_policy};
 use super::sign_policy::{
-    OwnerReadError, POLICY_BODY_INVALID, PreparedPolicy, PromptSignError, atomic_write_string,
-    change_owner_hint, prepare_policy, read_owner_pubkey, render_with_signature,
-    sign_with_seed_text, write_failure,
+    INVALID_OWNER_SEED, OWNER_SEED_UNLOCK_FAILED, OwnerReadError, POLICY_BODY_INVALID,
+    PreparedPolicy, PromptSignError, atomic_write_string, change_owner_hint, prepare_policy,
+    read_owner_pubkey, render_with_signature, sign_with_seed_text, write_failure,
 };
 use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
@@ -1397,8 +1397,8 @@ fn verified_rendering<C: EditCommand>(
 fn sign_failure(error: PromptSignError, enrolled: &[u8; 32]) -> Failure {
     match error {
         PromptSignError::Policy(e) => (e.wire_code(), e.to_string()),
-        PromptSignError::Env(message) => ("sign_policy.invalid_owner_seed", message),
-        PromptSignError::Unlock(message) => ("sign_policy.owner_seed_unlock_failed", message),
+        PromptSignError::Env(message) => (INVALID_OWNER_SEED, message),
+        PromptSignError::Unlock(message) => (OWNER_SEED_UNLOCK_FAILED, message),
         PromptSignError::Mismatch { derived } => {
             let derived_address = stellar_strkey::ed25519::PublicKey(derived)
                 .to_string()

@@ -3,7 +3,9 @@
 //! Without a subcommand, `approve --id` decides one approval in [`run`].
 
 mod common;
-pub(crate) use common::{approval_store_dir, approval_store_open_error, reopen_shown_entry};
+pub(crate) use common::{
+    approval_store_dir, approval_store_open_error, approval_store_path, reopen_shown_entry,
+};
 mod consent_record;
 pub mod credential;
 mod gc;

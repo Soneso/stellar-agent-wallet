@@ -42,7 +42,7 @@ pub(crate) fn approval_store_dir() -> Result<PathBuf, WalletError> {
     })
 }
 
-pub(super) fn approval_store_path(profile_name: &str) -> Result<PathBuf, WalletError> {
+pub(crate) fn approval_store_path(profile_name: &str) -> Result<PathBuf, WalletError> {
     Ok(approval_store_dir()?.join(format!("{profile_name}.toml")))
 }
 

@@ -1,13 +1,12 @@
 //! The status selection and projection of one retained operation.
 //!
 //! Each reads one authenticated window image and no network. The projection
-//! carries stored facts, and neither an amount, a recovery outcome nor a next
-//! action.
+//! also reads a live rejection from the approval inbox, which authorizes nothing.
+//! It carries stored facts, and neither an amount, a recovery outcome nor a next action.
 
 use serde::Serialize;
-use stellar_agent_core::approval::inspection::InspectionReason;
+use stellar_agent_core::approval::inspection::{InspectionReason, read_live_rejection};
 use stellar_agent_core::error::{ValidationError, WalletError};
-use stellar_agent_core::profile::Profile;
 
 use super::{
     BusinessId, ExposureIdentity, OperationId, OperationProvenance, OperationResult,
@@ -116,7 +115,7 @@ pub struct HoldProjection {
 pub struct ApprovalLink {
     /// The public approval id, which is the approval nonce.
     pub(super) id: String,
-    /// The durable disposition or the reason the approval is no longer live.
+    /// The durable disposition, a live inbox rejection, or the reason approval lapsed.
     pub(super) state: ApprovalLinkState,
     /// What prevents sending a request that still has time left.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -131,10 +130,12 @@ pub(super) enum ApprovalLinkState {
     Expired,
     Consumed,
     Revoked,
+    Rejected,
     Invalidated,
 }
 
-/// The stored status of one operation, from one authenticated image.
+/// The stored status of one operation from one authenticated image, with a live
+/// rejection from the inbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OperationProjection {
     /// The business id, or `None` for an ephemeral operation.
@@ -212,7 +213,7 @@ fn approval(
     wire: &WireFile,
     record: &WireOperation,
     now: u64,
-    profile: &Profile,
+    status: &OperationStatus<'_>,
 ) -> Option<ApprovalLink> {
     if record.state != OperationState::AwaitingApproval {
         return None;
@@ -223,10 +224,18 @@ fn approval(
         .records
         .iter()
         .find(|approval| approval.linked_to(record))?;
-    let reason = InvalidationCheck::new(profile).reason(stored, record, now);
+    let reason = InvalidationCheck::new(status.profile).reason(stored, record, now);
     let state = match stored.state {
         ApprovalState::Pending if now >= stored.expiry() => ApprovalLinkState::Expired,
         ApprovalState::Pending if reason.is_some() => ApprovalLinkState::Invalidated,
+        ApprovalState::Pending
+            if stored.consent.is_none()
+                && status.inbox.is_some_and(|path| {
+                    read_live_rejection(path, &stored.nonce, now).is_some()
+                }) =>
+        {
+            ApprovalLinkState::Rejected
+        }
         ApprovalState::Pending => ApprovalLinkState::Pending,
         ApprovalState::Consumed => ApprovalLinkState::Consumed,
         ApprovalState::Revoked => ApprovalLinkState::Revoked,
@@ -242,7 +251,7 @@ fn project(
     wire: &WireFile,
     record: &WireOperation,
     now: u64,
-    profile: &Profile,
+    status: &OperationStatus<'_>,
 ) -> OperationProjection {
     OperationProjection {
         business_id: record.business_id.clone(),
@@ -258,7 +267,7 @@ fn project(
                 })
             }),
         }),
-        approval: approval(wire, record, now, profile),
+        approval: approval(wire, record, now, status),
         result: record.result.clone(),
     }
 }
@@ -354,8 +363,8 @@ impl OperationStatus<'_> {
         }))
     }
 
-    /// The stored status of operation `id` from one authenticated read. `None` when the
-    /// window retains no such operation.
+    /// The status of operation `id` from one authenticated read, with a live rejection
+    /// from the inbox when one is set. `None` when the window retains no such operation.
     ///
     /// # Errors
     ///
@@ -369,7 +378,7 @@ impl OperationStatus<'_> {
         };
         let now = now_ms()?;
         if let Some(record) = records(&wire).iter().find(|record| &record.id == id) {
-            return Ok(Some(project(&wire, record, now, self.profile)));
+            return Ok(Some(project(&wire, record, now, self)));
         }
         Ok(tombstones(&wire)
             .iter()

@@ -12,7 +12,7 @@ pub use selection::settlement_selections_for_test;
 pub use selection::{ClearSelection, clear_requirements, status_requirements};
 use selection::{Subject, settlement_selection};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1792,7 +1792,8 @@ pub fn select_status(
 }
 
 /// Projects the target's operation from the current window. `None` when the
-/// target names no operation or the window no longer holds it.
+/// target names no operation or the window no longer holds it. A readable
+/// `inbox` supplies live rejections for requests still waiting for consent.
 ///
 /// # Errors
 ///
@@ -1801,11 +1802,13 @@ pub fn operation_projection(
     profile: &Profile,
     window: &PersistedWindowStore,
     target: &crate::policy_state::StatusTarget,
+    inbox: Option<&Path>,
 ) -> Result<Option<crate::policy_state::OperationProjection>, StatusFailure> {
     let Some(id) = &target.operation_id else {
         return Ok(None);
     };
     crate::policy_state::OperationStatus::new(window, profile)
+        .with_inbox(inbox)
         .projection(id)
         .map_err(StatusFailure::WindowUnreadable)
 }

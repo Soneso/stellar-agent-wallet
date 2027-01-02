@@ -4240,12 +4240,9 @@ pub(super) async fn verify_attestation_subject_gate(
         })
         .transpose()?;
 
-    let approvals_dir = server.resolve_approval_dir().map_err(|e| {
-        tracing::debug!(tool = tool_name, "approval dir resolution failed");
-        tracing::trace!(error = %e, tool = tool_name, "approval dir resolution failure detail");
-        approval_required_indistinguishable(&profile_name, SENDS_NONCE)
-    })?;
-    let store_path = approvals_dir.join(format!("{profile_name}.toml"));
+    let store_path = server
+        .approval_store_path(&profile_name)
+        .map_err(|_| approval_required_indistinguishable(&profile_name, SENDS_NONCE))?;
     let store = open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
         .map_err(|e| {
             tracing::debug!(tool = tool_name, "approval store open failed");
@@ -4694,9 +4691,8 @@ pub(crate) fn durable_proof_witness(
 /// refuse on its own.
 fn live_rejection(server: &WalletServer, nonce: &str) -> Option<rmcp::model::CallToolResult> {
     let path = server
-        .resolve_approval_dir()
-        .ok()?
-        .join(format!("{}.toml", server.profile_name_for_approval()));
+        .approval_store_path(&server.profile_name_for_approval())
+        .ok()?;
     let now = stellar_agent_network::clock::now_ms().ok()?;
     stellar_agent_core::approval::inspection::read_live_rejection(&path, nonce, now)
         .map(|_| approval_rejected_error(None))

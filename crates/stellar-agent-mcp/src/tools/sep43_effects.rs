@@ -1125,9 +1125,8 @@ impl WalletServer {
         )
         .map_err(|error| unavailable(error.to_string()))?;
         let path = self
-            .resolve_approval_dir()
-            .map_err(|error| unavailable(error.to_string()))?
-            .join(format!("{}.toml", self.profile_name_for_approval()));
+            .approval_store_path(&self.profile_name_for_approval())
+            .map_err(|error| unavailable(error.to_string()))?;
         let mut spent = self
             .lock_approval_spent(nonce)
             .map_err(|err| err.into_result(crate::tools::common::approval_consumed_error))?;

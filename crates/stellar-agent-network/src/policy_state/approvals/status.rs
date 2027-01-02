@@ -424,4 +424,4 @@ fn verification(view: &mut Value, inspection: Option<Inspection>) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::policy_state) mod tests;

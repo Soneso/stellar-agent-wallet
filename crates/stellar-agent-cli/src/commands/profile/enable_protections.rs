@@ -2595,6 +2595,40 @@ pub(super) mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         for rotate in [false, true] {
+            let mut fixture = Fixture::new();
+            if rotate {
+                fixture.run().unwrap();
+                fixture.preview.take();
+                fixture.args.rotate = true;
+            }
+            // The fixture supplies both of its usual owner variables automatically.
+            const MISSING_VAR: &str = "ENABLE_MISSING_OWNER_TEST";
+            fixture.args.secret_env = Some(MISSING_VAR.into());
+            let _tty = crate::common::tty::tests::test_tty(true, true);
+            drop(acquire(&fixture.path()).unwrap());
+            let before = wallet_state(&fixture);
+            for value in [None, Some("".as_ref())] {
+                let _env = ScopedEnvVar::new(MISSING_VAR, value);
+                for yes in [false, true] {
+                    fixture.args.yes = yes;
+                    let (code, message) = fixture.run().unwrap_err();
+                    assert_eq!(code, super::super::sign_policy::INVALID_OWNER_SEED);
+                    assert!(!message.contains(MISSING_VAR));
+                    assert!(!message.contains("--previous-owner-secret-env"));
+                    assert!(fixture.preview.borrow().is_empty());
+                    assert_eq!(wallet_state(&fixture), before);
+                }
+            }
+            fixture.args.secret_env = None;
+            fixture.args.rotate = false;
+            fixture.args.yes = false;
+            assert_eq!(check_native_body(&mut fixture).unwrap()["valid"], rotate);
+            assert_eq!(
+                native_state(&mut fixture).unwrap()["state"],
+                if rotate { "enabled" } else { "absent" }
+            );
+            assert!(fixture.preview.borrow().is_empty());
+
             for defect in [
                 "version",
                 "passkeys",

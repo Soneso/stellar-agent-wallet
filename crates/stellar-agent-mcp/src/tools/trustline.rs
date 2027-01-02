@@ -138,11 +138,10 @@ impl WalletServer {
                 return false;
             }
         };
-        let Ok(dir) = self.resolve_approval_dir() else {
+        let profile_name = self.profile_name_for_approval();
+        let Ok(path) = self.approval_store_path(&profile_name) else {
             return false;
         };
-        let profile_name = self.profile_name_for_approval();
-        let path = dir.join(format!("{profile_name}.toml"));
         let Ok(store) = open_with_retry(&path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
         else {
             return false;

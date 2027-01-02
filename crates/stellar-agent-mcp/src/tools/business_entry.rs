@@ -578,13 +578,12 @@ impl WalletServer {
             })
         })?;
         let name = self.profile_name_for_approval();
-        let directory = self.resolve_approval_dir().map_err(|error| {
+        let path = self.approval_store_path(&name).map_err(|error| {
             ProducerError::Inbox(ApprovalError::Io {
                 kind: std::io::ErrorKind::Other,
                 source: std::io::Error::other(error),
             })
         })?;
-        let path = directory.join(format!("{name}.toml"));
         // Opening the inbox creates its private directory, which the producer
         // lock needs.
         drop(
@@ -854,11 +853,12 @@ impl WalletServer {
         &self,
         profile_name: &str,
     ) -> Result<PendingApprovalStore, ApprovalStoreOpenError> {
-        let approvals_dir = self
-            .resolve_approval_dir()
+        let store_path = self
+            .approval_store_path(profile_name)
             .map_err(ApprovalStoreOpenError::DirResolution)?;
-        std::fs::create_dir_all(&approvals_dir).map_err(ApprovalStoreOpenError::CreateDir)?;
-        let store_path = approvals_dir.join(format!("{profile_name}.toml"));
+        if let Some(dir) = store_path.parent() {
+            std::fs::create_dir_all(dir).map_err(ApprovalStoreOpenError::CreateDir)?;
+        }
         open_with_retry(&store_path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
             .map_err(ApprovalStoreOpenError::Open)
     }
