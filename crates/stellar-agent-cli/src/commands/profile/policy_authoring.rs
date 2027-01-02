@@ -98,7 +98,9 @@ use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
 };
 use crate::common::render;
-use crate::common::spending_preview::{SpendingPreview, with_shown_preview, write_preview_text};
+use crate::common::spending_preview::{
+    SpendingPreview, summary_after_preview, with_shown_preview, write_preview_text,
+};
 use crate::common::tty::{HiddenLine, read_hidden_line, stdin_and_stderr_are_terminals};
 
 pub(super) const CHANGED_DURING_EDIT: &str = "profile.policy_changed_during_edit";
@@ -830,7 +832,7 @@ where
             log,
             start.profile_name
         );
-        finish(stderr, start, edited, Some(summary), None)
+        finish(stderr, start, edited, summary_after_preview(summary), None)
     }
 }
 
@@ -1708,6 +1710,7 @@ pub(super) mod tests {
     struct Seams {
         load: LoadSeam,
         terminal: bool,
+        stdout_terminal: Option<bool>,
         read_policy: ReadSeam,
         read_seed: Box<dyn FnMut() -> io::Result<Zeroizing<String>>>,
         before_sign: Box<dyn FnOnce()>,
@@ -1726,6 +1729,7 @@ pub(super) mod tests {
             Self {
                 load: Box::new(move |_| Ok(profile.clone())),
                 terminal: true,
+                stdout_terminal: None,
                 read_policy: Box::new(|path| std::fs::read_to_string(path)),
                 read_seed: Box::new(|| Ok(Zeroizing::new(owner_seed()))),
                 before_sign: Box::new(|| {}),
@@ -1834,6 +1838,7 @@ pub(super) mod tests {
         let Seams {
             load,
             terminal,
+            stdout_terminal,
             read_policy,
             mut read_seed,
             before_sign,
@@ -1845,7 +1850,11 @@ pub(super) mod tests {
             hook,
             buffer,
         } = seams;
-        let _tty = crate::common::tty::tests::test_tty(terminal, terminal);
+        let _tty = crate::common::tty::tests::test_tty_streams(
+            terminal,
+            stdout_terminal.unwrap_or(terminal),
+            terminal,
+        );
         let mut stderr = stderr.unwrap_or_else(|| {
             Box::new(TestStderr {
                 buffer: buffer.clone(),
@@ -2818,7 +2827,9 @@ pub(super) mod tests {
                 if pinned {
                     fixture.pin(1, fixture.digest(), owner_public());
                 }
-                let outcome = drive(&args(&recipient), Seams::new(&fixture)).await;
+                let mut seams = Seams::new(&fixture);
+                seams.terminal = signed_body;
+                let outcome = drive(&args(&recipient), seams).await;
                 outcome.succeeded();
                 if !signed_body || listed {
                     let summary = &outcome.data()["spending_summary"];
@@ -3129,11 +3140,48 @@ pub(super) mod tests {
         assert!(!outcome.stderr.contains(RESTART));
     }
 
+    async fn drive_policy_edit(set_limit: bool, seams: Seams) -> Outcome {
+        if set_limit {
+            drive(&limit_args(NAME, "total", "25").unwrap(), seams).await
+        } else {
+            drive(&args(&account(7)), seams).await
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn draft_answers_repeat_the_preview_only_for_redirected_output() {
+        for set_limit in [false, true] {
+            let raw = body_with_total_budget();
+            let fixture = Fixture::draft(&raw);
+            let terminal = drive_policy_edit(set_limit, Seams::new(&fixture)).await;
+            terminal.succeeded();
+            assert!(terminal.data().get("spending_summary").is_none());
+            let expected = fixture.written_summary(AuthorityStatus::Draft);
+            assert_preview(&terminal.stderr, &expected);
+            let mut full = terminal.data().clone();
+            full["spending_summary"] = serde_json::json!(expected);
+
+            for stderr in [false, true] {
+                std::fs::write(&fixture.path, &raw).unwrap();
+                let mut seams = Seams::new(&fixture);
+                seams.terminal = stderr;
+                seams.stdout_terminal = Some(false);
+                let outcome = drive_policy_edit(set_limit, seams).await;
+                outcome.succeeded();
+                assert_preview(&outcome.stderr, &expected);
+                assert_eq!(outcome.data(), &full);
+            }
+        }
+    }
+
     #[tokio::test]
     #[serial]
     async fn draft_envelope_is_labeled_draft() {
         let fixture = Fixture::draft(&body());
-        let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
+        let mut seams = Seams::new(&fixture);
+        seams.terminal = false;
+        let outcome = drive(&args(&account(7)), seams).await;
         outcome.succeeded();
         assert_eq!(
             outcome.data()["spending_summary"]["authority_status"],
@@ -3861,11 +3909,7 @@ criteria = []
                 Ok(Zeroizing::new(owner_seed()))
             });
             seams.before_sign = Box::new(|| panic!("a changed owner must not reach the signer"));
-            let outcome = if set_limit {
-                drive(&limit_args(NAME, "total", "25").unwrap(), seams).await
-            } else {
-                drive(&args(&account(7)), seams).await
-            };
+            let outcome = drive_policy_edit(set_limit, seams).await;
             outcome.refused(CHANGED_DURING_EDIT);
             assert_eq!(outcome.message(), "enrolled owner: changed during edit");
             assert_eq!(fixture.contents(), before);

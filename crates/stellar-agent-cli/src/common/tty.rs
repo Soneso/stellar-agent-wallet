@@ -8,16 +8,22 @@ use zeroize::Zeroizing;
 /// Whether an operator can see a question on stderr and answer it on stdin. The y/n question of
 /// `approve` does not use this check and also reads piped input.
 pub(crate) fn stdin_and_stderr_are_terminals() -> bool {
-    let (stdin, stderr) = terminal_streams();
+    let (stdin, _, stderr) = terminal_streams();
     stdin && stderr
 }
 
 /// Whether the operator sees output on stderr, even with redirected input.
 pub(crate) fn stderr_is_terminal() -> bool {
-    terminal_streams().1
+    terminal_streams().2
 }
 
-fn terminal_streams() -> (bool, bool) {
+/// Both the preview on stderr and the answer on stdout reach terminals.
+pub(crate) fn stdout_and_stderr_are_terminals() -> bool {
+    let (_, stdout, stderr) = terminal_streams();
+    stdout && stderr
+}
+
+fn terminal_streams() -> (bool, bool, bool) {
     #[cfg(test)]
     if let Some(streams) = tests::TEST_TTY.get() {
         tests::TEST_TTY_CHECKS.set(tests::TEST_TTY_CHECKS.get() + 1);
@@ -25,6 +31,7 @@ fn terminal_streams() -> (bool, bool) {
     }
     (
         std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
         std::io::stderr().is_terminal(),
     )
 }
@@ -87,10 +94,10 @@ pub(crate) mod tests {
     use super::*;
 
     thread_local! {
-        /// The terminal state of stdin and stderr that
+        /// The terminal state of stdin, stdout, and stderr that
         /// [`terminal_streams`] reports in place of the real
         /// streams.
-        pub(crate) static TEST_TTY: std::cell::Cell<Option<(bool, bool)>> =
+        pub(super) static TEST_TTY: std::cell::Cell<Option<(bool, bool, bool)>> =
             const { std::cell::Cell::new(None) };
         /// How often [`terminal_streams`] answered from
         /// [`TEST_TTY`] on this thread.
@@ -99,7 +106,7 @@ pub(crate) mod tests {
     }
 
     /// Restores the previous terminal state when dropped.
-    pub(crate) struct TestTty(Option<(bool, bool)>);
+    pub(crate) struct TestTty(Option<(bool, bool, bool)>);
 
     impl Drop for TestTty {
         fn drop(&mut self) {
@@ -107,10 +114,27 @@ pub(crate) mod tests {
         }
     }
 
-    /// Reports `stdin` and `stderr` as the terminal state until the guard
-    /// drops.
+    /// Treats stdout like stderr until the guard drops.
     pub(crate) fn test_tty(stdin: bool, stderr: bool) -> TestTty {
-        TestTty(TEST_TTY.replace(Some((stdin, stderr))))
+        test_tty_streams(stdin, stderr, stderr)
+    }
+
+    /// Sets each stream independently to model redirected output.
+    pub(crate) fn test_tty_streams(stdin: bool, stdout: bool, stderr: bool) -> TestTty {
+        TestTty(TEST_TTY.replace(Some((stdin, stdout, stderr))))
+    }
+
+    #[test]
+    fn both_output_streams_must_be_terminals() {
+        for (stdout, stderr, expected) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let _tty = test_tty_streams(!stdout, stdout, stderr);
+            assert_eq!(stdout_and_stderr_are_terminals(), expected);
+        }
     }
 
     /// How often [`terminal_streams`] answered from the
@@ -180,14 +204,13 @@ pub(crate) mod tests {
     /// streams must be terminals.
     #[test]
     fn each_reported_check_is_counted() {
-        let previous = TEST_TTY.replace(Some((true, false)));
+        let _tty = test_tty(true, false);
         let before = TEST_TTY_CHECKS.get();
         assert!(!stdin_and_stderr_are_terminals());
-        TEST_TTY.set(Some((false, true)));
+        let _tty = test_tty(false, true);
         assert!(!stdin_and_stderr_are_terminals());
-        TEST_TTY.set(Some((true, true)));
+        let _tty = test_tty(true, true);
         assert!(stdin_and_stderr_are_terminals());
         assert_eq!(TEST_TTY_CHECKS.get() - before, 3);
-        TEST_TTY.set(previous);
     }
 }

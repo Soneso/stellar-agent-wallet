@@ -5713,11 +5713,10 @@ pub(crate) mod tests {
         } else {
             Profile::builder_testnet_named("operator", "s", "a", "n", "b").build()
         };
-        let previous = crate::common::tty::tests::TEST_TTY.replace(Some(terminal));
+        let _tty = crate::common::tty::tests::test_tty(terminal.0, terminal.1);
         let checks = crate::common::tty::tests::TEST_TTY_CHECKS.get();
         let outcome = protected_approve_rule(&profile, yes);
         assert_eq!(crate::common::tty::tests::TEST_TTY_CHECKS.get(), checks);
-        crate::common::tty::tests::TEST_TTY.set(previous);
         outcome.map_err(|envelope| {
             let error = envelope.error.unwrap();
             assert_eq!(error.message, YES_REFUSED_ON_MAINNET);
@@ -5758,7 +5757,7 @@ pub(crate) mod tests {
             )
             .build();
         for terminal in [(true, true), (false, false)] {
-            let previous = crate::common::tty::tests::TEST_TTY.replace(Some(terminal));
+            let _tty = crate::common::tty::tests::test_tty(terminal.0, terminal.1);
             let checks = crate::common::tty::tests::TEST_TTY_CHECKS.get();
             let envelope = protected_approve_rule(&profile, true).unwrap_err();
             let error = envelope.error.unwrap();
@@ -5769,7 +5768,6 @@ pub(crate) mod tests {
             );
             assert_eq!(crate::common::tty::tests::TEST_TTY_CHECKS.get(), checks);
             assert!(protected_approve_rule(&profile, false).is_ok());
-            crate::common::tty::tests::TEST_TTY.set(previous);
         }
     }
 

@@ -112,6 +112,11 @@ pub(crate) fn with_shown_preview(refusal: Envelope<()>, shown: Option<&Value>) -
     }
 }
 
+/// Keep the summary after a preview if either output stream is redirected.
+pub(crate) fn summary_after_preview(summary: SpendingSummary) -> Option<SpendingSummary> {
+    (!super::tty::stdout_and_stderr_are_terminals()).then_some(summary)
+}
+
 fn unwritable(error: &dyn std::fmt::Display) -> (&'static str, String) {
     (
         SPENDING_PREVIEW_UNWRITABLE,

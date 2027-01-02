@@ -35,7 +35,7 @@ use crate::common::{
     help,
     profile_access::load_profile_reconciled,
     render,
-    spending_preview::{SpendingPreview, with_shown_preview},
+    spending_preview::{SpendingPreview, summary_after_preview, with_shown_preview},
     tty::read_line_from_terminal,
 };
 use clap::Args;
@@ -820,9 +820,11 @@ pub(super) async fn execute(
         "rotated": exists,
         "cross_check_thresholds_added": thresholds_added,
         "next": next,
-        "spending_summary": spending_summary,
         "window_state": window_state,
     });
+    if let Some(summary) = summary_after_preview(spending_summary) {
+        data["spending_summary"] = serde_json::json!(summary);
+    }
     if !signed.warnings.is_empty() {
         data["warnings"] = signed.warnings.into();
     }
@@ -1712,6 +1714,9 @@ pub(super) mod tests {
                 shown: RefCell::new(None),
             }
         }
+        fn written_document(&self) -> toml_edit::DocumentMut {
+            parse_policy_body(&std::fs::read_to_string(self.path()).unwrap()).unwrap()
+        }
         fn path(&self) -> std::path::PathBuf {
             self.dir.path().join("policy.toml")
         }
@@ -2016,6 +2021,7 @@ pub(super) mod tests {
     #[test]
     #[serial]
     fn ceremony_pins_the_signed_draft_before_enablement() {
+        let _tty = crate::common::tty::tests::test_tty(false, false);
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let mut fixture = Fixture::new();
@@ -3625,8 +3631,7 @@ pub(super) mod tests {
         old["contract_transfer_max_fee_stroops"] = toml_edit::value(1_000_000);
         old["mainnet"]["installation_nonce_sha256"] =
             toml_edit::value(output["installation_nonce_sha256"].as_str().unwrap());
-        let mut current =
-            parse_policy_body(&std::fs::read_to_string(fixture.path()).unwrap()).unwrap();
+        let mut current = fixture.written_document();
         current.remove("signature");
         assert_eq!(current.to_string(), old.to_string());
         fixture.verify_signed(8);
@@ -4672,6 +4677,7 @@ pub(super) mod tests {
     #[test]
     #[serial]
     fn enable_check_summarizes_without_writes() {
+        let _tty = crate::common::tty::tests::test_tty(true, true);
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -4772,14 +4778,41 @@ pub(super) mod tests {
 
     #[test]
     #[serial]
+    fn enable_and_rotate_keep_verified_summaries_only_for_redirected_output() {
+        use crate::common::tty::tests::test_tty_streams;
+
+        for (stdout, stderr) in [(true, true), (false, false), (false, true)] {
+            let _tty = test_tty_streams(stderr, stdout, stderr);
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            let mut fixture = Fixture::new();
+            for rotate in [false, true] {
+                fixture.args.rotate = rotate;
+                let output = fixture.run().unwrap();
+                assert_eq!(output["rotated"], rotate);
+                if stdout && stderr {
+                    assert!(output.get("spending_summary").is_none());
+                } else {
+                    let doc = fixture.written_document();
+                    let expected =
+                        summarize_for_profile(&doc, &fixture.profile, AuthorityStatus::Verified);
+                    assert_eq!(output["spending_summary"], serde_json::json!(expected));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
     fn enable_preview_shows_bound_body() {
+        let _tty = crate::common::tty::tests::test_tty(false, false);
         use stellar_agent_core::policy::v1::parse_approval_credentials;
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let fixture = Fixture::new();
         let result = fixture.run().unwrap();
         let text = String::from_utf8(fixture.preview.borrow().clone()).unwrap();
-        let doc = parse_policy_body(&std::fs::read_to_string(fixture.path()).unwrap()).unwrap();
+        let doc = fixture.written_document();
         let fingerprint = parse_approval_credentials(doc["mainnet"].get("approval_credentials"))
             .unwrap()[0]
             .fingerprint();
@@ -4810,6 +4843,7 @@ pub(super) mod tests {
     #[test]
     #[serial]
     fn a_pinned_installation_previews_an_unsigned_body() {
+        let _tty = crate::common::tty::tests::test_tty(false, false);
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -5078,6 +5112,7 @@ pub(super) mod tests {
     #[test]
     #[serial]
     fn contract_fee_mainnet_report_tracks_verified_bytes() {
+        let _tty = crate::common::tty::tests::test_tty(false, false);
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let mut fixture = Fixture::new();
