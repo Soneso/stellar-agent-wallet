@@ -351,13 +351,9 @@ fn limit_lines(
                 }
             }
         } else if !differences.is_empty() || LIMIT_KEYS.contains(&row.key) {
-            // Agreed budgets exclude tools that deny unlisted payments. Period
-            // amounts already agree across every tool in the row's window.
-            let value = if differences.is_empty() && row.key != PERIOD_CAPS {
-                &entry[row.key]
-            } else {
-                row.values.first().copied().unwrap_or(&Value::Null)
-            };
+            // A recipient on one list can use another list's budget even
+            // when every tool denies payments to addresses on neither list.
+            let value = row.values.first().copied().unwrap_or(&Value::Null);
             row.append(&prefix, value, unit, lines);
         }
     }
@@ -534,9 +530,10 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::common::render::FailingWriter;
+    use stellar_agent_core::audit_log::test_helpers::COLLIDING_ACCOUNTS;
     use stellar_agent_core::policy::v1::presets::{
-        Archetype, AuthorityStatus, DerivedSpending, PRESETS, PresetAsset, PresetInput, derive,
-        find_preset, plan, policy_body, summarize,
+        Archetype, AuthorityStatus, DerivedSpending, PRESETS, PresetAsset, PresetInput, Treatment,
+        derive, find_preset, plan, policy_body, summarize,
     };
     use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
     use stellar_agent_stablecoin::pins::USDC_MAINNET_ISSUER;
@@ -836,29 +833,53 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn uniform_tools_omit_the_budget_excluded_by_a_second_allowlist() {
+    fn uniform_tools_show_the_budget_with_a_second_allowlist() {
+        // Only payment rules get the extra list.
+        const LIST_KIND: &str = "counterparty_allowlist";
         let (mut body, _) = derived("api-day", PresetAsset::Native, true, false);
-        add_criterion_copy(&mut body, "counterparty_allowlist", |list| {
+        let address = COLLIDING_ACCOUNTS[0];
+        add_criterion_copy(&mut body, LIST_KIND, |list| {
+            list["allowlist"].as_array_mut().unwrap().push(address);
             list.remove("unlisted");
         });
-        let summary = summarize(&body, MAINNET_PASSPHRASE, AuthorityStatus::Draft);
-        let limits = &summary.limits[0];
-        assert!(
-            limits.tools.iter().all(
-                |tool| tool.unlisted_per_tx_cap.is_some() && tool.unlisted_period_cap.is_some()
-            )
-        );
-        let (text, _) = shown(OutputFormat::Table, &summary, None);
-        assert_eq!(
-            text.lines()
-                .filter(|line| line.starts_with("limits[native].unlisted_"))
-                .collect::<Vec<_>>(),
-            [
-                "limits[native].unlisted_mode: deny",
-                "limits[native].unlisted_per_tx_cap: none",
-                "limits[native].unlisted_period_cap: none",
-            ]
-        );
+        let check = |body: &toml_edit::DocumentMut| {
+            let summary = summarize(body, MAINNET_PASSPHRASE, AuthorityStatus::Draft);
+            let recipient = &summary.recipients.listed[0];
+            assert_eq!(recipient.recipient, address);
+            assert_eq!(
+                recipient.treatment,
+                Agreed::Uniform(Some(Treatment::Budgeted))
+            );
+            let limits = &summary.limits[0];
+            assert_eq!(limits.unlisted_per_tx_cap, Agreed::Uniform(None));
+            assert_eq!(limits.unlisted_period_cap, Agreed::Uniform(None));
+            let (text, _) = shown(OutputFormat::Table, &summary, None);
+            assert_eq!(
+                text.lines()
+                    .filter(|line| line.starts_with("limits[native].unlisted_"))
+                    .collect::<Vec<_>>(),
+                [
+                    "limits[native].unlisted_mode: deny",
+                    "limits[native].unlisted_per_tx_cap: 0.1 XLM",
+                    "limits[native].unlisted_period_cap.amount: 0.5 XLM",
+                    "limits[native].unlisted_period_cap.window: 1d",
+                ]
+            );
+        };
+        check(&body);
+        for rule in body["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+            let criteria = rule["criteria"].as_array_mut().unwrap();
+            if criteria
+                .iter()
+                .last()
+                .and_then(toml_edit::Value::as_inline_table)
+                .is_some_and(|c| c["kind"].as_str() == Some(LIST_KIND))
+            {
+                let copy = criteria.remove(criteria.len() - 1);
+                criteria.insert(0, copy);
+            }
+        }
+        check(&body);
     }
 
     #[test]
@@ -933,8 +954,7 @@ pub(crate) mod tests {
 
     #[test]
     fn each_rule_difference_gets_its_own_line() {
-        use stellar_agent_core::audit_log::test_helpers::COLLIDING_ACCOUNTS;
-        use stellar_agent_core::policy::v1::presets::{RecipientTreatment, ToolLimits, Treatment};
+        use stellar_agent_core::policy::v1::presets::{RecipientTreatment, ToolLimits};
 
         let (mut summary, _) = summary_and_plan("api-day", usdc(), true, false);
         let [common, changed] = COLLIDING_ACCOUNTS;

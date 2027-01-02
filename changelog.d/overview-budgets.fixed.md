@@ -1,0 +1,1 @@
+- The spending overview shows the budget that applies when another recipient list denies payments to addresses outside that list.
